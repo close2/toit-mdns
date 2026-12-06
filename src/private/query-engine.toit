@@ -21,9 +21,9 @@ import .cache
 
 class QueryEngine:
   /// Aggregation window after first PTR answer so multiple responders (including
-  /// peers offset by RFC 6762 §8.1's 250ms probe jitter or §6.2's 120ms shared
-  /// response delay) can reply before browse returns.
-  static BROWSE-AGGREGATION-US_ ::= 350_000
+  /// peers offset by RFC 6762 §8.1's 250ms probe jitter or §6's 1s multicast
+  /// rate limit / §6.2's 120ms shared response delay) can reply before browse returns.
+  static BROWSE-AGGREGATION-US_ ::= 1_200_000
   /// Initial retransmission interval per RFC 6762 §5.2 (1 second).
   static INITIAL-RETRY-INTERVAL-US_ ::= 1_000_000
   /// Minimum interval between identical multicast queries (RFC 6762 §6).

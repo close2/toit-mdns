@@ -264,8 +264,10 @@ test-invalid-names-rejected port/int:
       provider.handle MdnsService.REGISTER-INDEX ["badtype", 80, null, "ok", "names-host.local"] --client=99 --gid=0
     // Verify the valid hostname kept working and was not poisoned.
     assert-equals_ "names-host.local" client.hostname
-    sleep --ms=2200
-    ips := provider.lookup "names-host.local" --accept-ipv4=true --accept-ipv6=false --timeout-us=1_000_000
+    manager := provider.managers_.get "names-host.local"
+    assert-true_ manager != null
+    wait-established manager
+    ips := provider.lookup "names-host.local" --accept-ipv4=true --accept-ipv6=false --timeout-us=2_500_000
     assert-true_ (not ips.is-empty)
 
 test-dotted-instance-rejected port/int:
