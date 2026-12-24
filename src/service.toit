@@ -178,7 +178,7 @@ class MdnsServiceProvider extends services.ServiceProvider
       throw "HOSTNAME_NOT_ACTIVE: '$committed-key' (call set-hostname first)"
 
     is-default := name == null
-    effective-name := name or (manager.hostname[..manager.hostname.size - 6])
+    effective-name := effective-instance-name_ client manager type name
     service-key := "$(committed-key)|$(type.to-ascii-lower)|$(effective-name.to-ascii-lower)"
 
     existing-owner := service-owners_.get service-key
@@ -200,6 +200,21 @@ class MdnsServiceProvider extends services.ServiceProvider
     owned[service-key] = entry
     service-owners_[service-key] = client
 
+  /**
+  Returns the instance name with which a service is known to the $manager.
+
+  The $name is null if the client uses the default name. That name is derived
+    from the hostname when the service is registered for the first time. It
+    doesn't change if the hostname is renamed later.
+  */
+  effective-instance-name_ client/int manager/StateManager type/string name/string? -> string:
+    if name: return manager.registered-instance-name type name
+    services/Map? := client-services_.get client
+    if services:
+      services.do --values: | entry/RegisteredEntry_ |
+        if entry.is-default and (dns.name-equals entry.type type): return entry.instance-name
+    return manager.registered-instance-name type manager.hostname[..manager.hostname.size - 6]
+
   client-unregister_ client/int type/string --name/string?=null -> bool:
     names.validate-service-type type
     if name: names.validate-instance-name name
@@ -210,19 +225,9 @@ class MdnsServiceProvider extends services.ServiceProvider
     manager/StateManager? := managers_.get committed-key
     if not manager: return false
 
-    entry/RegisteredEntry_? := null
-    if name:
-      key := "$(committed-key)|$(type.to-ascii-lower)|$(name.to-ascii-lower)"
-      entry = owned.get key
-    else:
-      current-default := manager.hostname[..manager.hostname.size - 6]
-      key := "$(committed-key)|$(type.to-ascii-lower)|$(current-default.to-ascii-lower)"
-      entry = owned.get key
-      if not entry:
-        type-lower := type.to-ascii-lower
-        owned.do: | _ candidate/RegisteredEntry_ |
-          if candidate.is-default and candidate.type.to-ascii-lower == type-lower:
-            entry = candidate
+    effective-name := effective-instance-name_ client manager type name
+    key := "$(committed-key)|$(type.to-ascii-lower)|$(effective-name.to-ascii-lower)"
+    entry/RegisteredEntry_? := owned.get key
     if not entry: return false
     if (service-owners_.get entry.service-key) != client: return false
 
