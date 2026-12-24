@@ -119,11 +119,8 @@ class Client:
       --timeout/Duration=dns.DNS-DEFAULT-TIMEOUT:
     if not dns-helper.is-mdns-lookup-name name:
       throw (dns.DnsException "Not a .local name" --name=name)
-    mask := 0
-    record-types.do: mask |= it
-
     results := service_.lookup name
-        --record-types=mask
+        --record-types=(List.from record-types)
         --timeout-us=timeout.in-us
 
     parsed := []
@@ -261,9 +258,10 @@ class MdnsServiceClient extends ServiceClient implements MdnsService:
     return invoke_ MdnsService.LOOKUP-INDEX [name, accept-ipv4, accept-ipv6, timeout-us]
 
   lookup name/string -> List
-      --record-types/int
+      --record-types
       --timeout-us/int:
-    return invoke_ MdnsService.LOOKUP-DETAILED-INDEX [name, record-types, timeout-us]
+    types := record-types is int ? [record-types] : List.from record-types
+    return invoke_ MdnsService.LOOKUP-DETAILED-INDEX [name, types, timeout-us]
 
   register type/string port/int -> none
       --txt/Map?=null

@@ -64,7 +64,7 @@ test-service-discovery:
     // 5. Resolve the Instance
     print "Resolving Instance $ptr-data..."
     instance-results := server-b.lookup ptr-data
-        --record-types=(dns.RECORD-SRV | dns.RECORD-TXT)
+        --record-types={dns.RECORD-SRV, dns.RECORD-TXT}
         --timeout-us=2_000_000
         
     found-srv := false
