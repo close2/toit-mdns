@@ -160,10 +160,12 @@ test-hostname-case-preserved:
   print "Test: Provider preserves hostname case (RFC 6762 §16)..."
   provider := MdnsServiceProvider --port=TEST-PORT + 4
   try:
+    provider.on-opened 1
     provider.handle MdnsService.SET-HOSTNAME-INDEX "MyDevice.local" --client=1 --gid=0
     expect-equals "MyDevice.local"
         provider.handle MdnsService.GET-HOSTNAME-INDEX null --client=1 --gid=0
     // A second client using a different case shares the same manager.
+    provider.on-opened 2
     provider.handle MdnsService.SET-HOSTNAME-INDEX "mydevice.LOCAL" --client=2 --gid=0
     expect-equals 1 provider.managers_.size
     print "  PASS"
@@ -227,9 +229,11 @@ test-nsec-negative-response-and-fast-lookup:
   print "Test: NSEC negative response on AAAA query resolves immediately..."
   port := TEST-PORT + 1
   s1 := MdnsServiceProvider --port=port --local-ip=(net.IpAddress.parse "192.168.55.10")
+  s1.on-opened 1
   s1.handle MdnsService.SET-HOSTNAME-INDEX "ipv4only.local" --client=1 --gid=0
 
   s2 := MdnsServiceProvider --port=port
+  s2.on-opened 2
   s2.handle MdnsService.SET-HOSTNAME-INDEX "querier.local" --client=2 --gid=0
 
   try:
@@ -287,14 +291,17 @@ test-multi-responder-browse:
   print "Test: Multi-responder PTR browse collects both instances..."
   port := TEST-PORT + 3
   p1 := MdnsServiceProvider --port=port --local-ip=(net.IpAddress.parse "10.10.0.1")
+  p1.on-opened 1
   p1.handle MdnsService.SET-HOSTNAME-INDEX "node-one.local" --client=1 --gid=0
   p1.handle MdnsService.REGISTER-INDEX ["_clock._tcp", 8081, {"id": "1"}, "ClockOne"] --client=1 --gid=0
 
   p2 := MdnsServiceProvider --port=port --local-ip=(net.IpAddress.parse "10.10.0.2")
+  p2.on-opened 2
   p2.handle MdnsService.SET-HOSTNAME-INDEX "node-two.local" --client=2 --gid=0
   p2.handle MdnsService.REGISTER-INDEX ["_clock._tcp", 8082, {"id": "2"}, "ClockTwo"] --client=2 --gid=0
 
   browser := MdnsServiceProvider --port=port
+  browser.on-opened 3
   browser.handle MdnsService.SET-HOSTNAME-INDEX "browser-node.local" --client=3 --gid=0
   client := Client --hostname="browser-node.local" --service=browser.connect-locally
 

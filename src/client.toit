@@ -304,5 +304,7 @@ class LocalMdnsClient extends Client:
     super --hostname=hostname --service=provider_.connect-locally
 
   close -> none:
-    super
-    provider_.close
+    try:
+      super
+    finally:
+      provider_.close

@@ -49,10 +49,12 @@ test-integration:
   
   // Server A (Responder)
   server-a := MdnsServiceProvider --port=TEST-PORT
+  server-a.on-opened 1
   server-a.handle MdnsService.SET-HOSTNAME-INDEX "server-a.local" --client=1 --gid=0
   
   // Server B (Client)
   server-b := MdnsServiceProvider --port=TEST-PORT
+  server-b.on-opened 2
   server-b.handle MdnsService.SET-HOSTNAME-INDEX "client.local" --client=2 --gid=0
   
   try:

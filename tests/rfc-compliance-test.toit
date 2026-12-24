@@ -414,6 +414,7 @@ test-e2e-rfc-compliance:
   print "Testing E2E RFC 6762 compliance..."
 
   service := MdnsServiceProvider --port=TEST-PORT
+  service.on-opened 0
   service.handle MdnsService.SET-HOSTNAME-INDEX "rfc-test.local" --client=0 --gid=0
   service.handle MdnsService.REGISTER-INDEX ["_rfc._tcp", 9999, null, "RFCInstance"] --client=0 --gid=0
 
