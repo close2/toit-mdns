@@ -38,10 +38,10 @@ $service.MdnsServiceProvider (via RPC) or an in-process provider
 (see $LocalMdnsClient).
 */
 class Client:
-  static DEFAULT-HOSTNAME ::= "$(system.hostname).local"
+  /// The hostname of the system, as a `.local` name.
+  static DEFAULT-HOSTNAME ::= names.to-local-hostname system.hostname
 
   service_/MdnsService
-  requested-hostname_/string? := null
   closed_/bool := false
 
   constructor
@@ -164,19 +164,10 @@ class Client:
         --timeout=timeout
 
   /**
-  Validates $hostname and splits it into `[prefix, ".local"]`.
-  */
-  static parse_ hostname/string -> List:
-    names.validate-hostname hostname
-    prefix := hostname[..hostname.size - 6]
-    return [prefix, hostname[hostname.size - 6..]]
-
-  /**
   Sets the hostname for this client (must end with `.local`).
   */
   set-hostname hostname/string -> none:
-    parse_ hostname
-    requested-hostname_ = hostname
+    names.validate-hostname hostname
     service_.set-hostname hostname
 
   /** Returns the effective, conflict-resolved hostname for this client. */
