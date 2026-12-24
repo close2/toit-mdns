@@ -39,6 +39,19 @@ validate-hostname name/string -> bool:
   return true
 
 /**
+Converts the $system-hostname to a valid mDNS hostname.
+
+Systems may report a name with a domain, such as `printer.example.com`, or
+  `MacBook.local`. Only its first label is used.
+*/
+to-local-hostname system-hostname/string -> string:
+  dot := system-hostname.index-of "."
+  label := dot >= 0 ? system-hostname[..dot] : system-hostname
+  label = dns-helper.truncate-utf8 label MAX-DNS-LABEL-OCTETS
+  if label.is-empty: label = "toit"
+  return "$(label).local"
+
+/**
 Validates a DNS-SD service $type per RFC 6763 §7 (`_<name>._tcp` or `_<name>._udp`).
 
 Throws `"INVALID_SERVICE_TYPE: ..."` if $type includes `.local`, lacks a valid

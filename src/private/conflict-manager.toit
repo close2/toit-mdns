@@ -10,9 +10,6 @@ import log
 import .dns-helper as dns-helper
 import .names as names
 
-/// Maximum octets in a single DNS label per RFC 1035 §2.3.4.
-MAX-DNS-LABEL-OCTETS_ ::= 63
-
 /**
 Generates new hostnames or service-instance names when conflicts occur.
 */
@@ -43,7 +40,7 @@ class ConflictManager:
           next-number = number + 1
 
     num-suffix := "-$next-number"
-    max-base-len := MAX-DNS-LABEL-OCTETS_ - num-suffix.size
+    max-base-len := names.MAX-DNS-LABEL-OCTETS - num-suffix.size
     if base-name.size > max-base-len:
       base-name = dns-helper.truncate-utf8 base-name max-base-len
 
