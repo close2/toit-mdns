@@ -100,12 +100,12 @@ class MdnsServiceProvider extends services.ServiceProvider
     if index == MdnsService.LOOKUP-DETAILED-INDEX:
       if arguments is not List: throw "INVALID_ARGUMENT"
       args := arguments as List
-      if args.size != 3 or args[0] is not string or args[1] is not int or args[2] is not int:
+      if args.size != 3 or args[0] is not string or args[2] is not int:
         throw "INVALID_ARGUMENT"
       timeout := min (max 0 (args[2] as int)) MAX-LOOKUP-TIMEOUT-US_
       return with-client-lookup_ client:
         lookup (args[0] as string)
-            --record-types=(args[1] as int)
+            --record-types=args[1]
             --timeout-us=timeout
     if index == MdnsService.REGISTER-INDEX:
       if arguments is not List: throw "INVALID_ARGUMENT"
@@ -505,14 +505,18 @@ class MdnsServiceProvider extends services.ServiceProvider
     if not dns.is-mdns-lookup-name name:
       throw "INVALID_ARGUMENT: not a .local name: $name"
     ensure-socket_
-    mask := 0
-    if accept-ipv4: mask |= dns.RECORD-A
-    if accept-ipv6: mask |= dns.RECORD-AAAA
-    results := query-engine_.lookup name --record-types=mask --timeout-us=timeout-us
-    return results
+    types := []
+    if accept-ipv4: types.add dns.RECORD-A
+    if accept-ipv6: types.add dns.RECORD-AAAA
+    return query-engine_.lookup name --record-types=types --timeout-us=timeout-us
 
+  /**
+  Looks up records for specific $record-types.
+
+  See $MdnsService.lookup.
+  */
   lookup name/string -> List
-      --record-types/int
+      --record-types
       --timeout-us/int:
     if not dns.is-mdns-lookup-name name:
       throw "INVALID_ARGUMENT: not a .local name: $name"
@@ -550,7 +554,7 @@ class DirectMdnsService_ implements MdnsService:
         --timeout-us=timeout-us
 
   lookup name/string -> List
-      --record-types/int
+      --record-types
       --timeout-us/int:
     return provider_.lookup name
         --record-types=record-types
