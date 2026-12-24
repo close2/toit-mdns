@@ -15,10 +15,12 @@ test-hostname-conflict:
   // 1. Start two providers
   s1 := MdnsServiceProvider --port=port
   s1.install
+  s1.on-opened 1
   s1.handle MdnsService.SET-HOSTNAME-INDEX "device.local" --client=1 --gid=0
   
   s2 := MdnsServiceProvider --port=port --local-ip=(net.IpAddress.parse "1.2.3.4")
   s2.install
+  s2.on-opened 2
   s2.handle MdnsService.SET-HOSTNAME-INDEX "other.local" --client=2 --gid=0
   
   try:
@@ -34,6 +36,7 @@ test-hostname-conflict:
     print "Triggering conflict: Setting s2 instance to 'device.local'..."
     // Verify S2 renamed
     // Trigger conflict by setting S2 to the same name as S1
+    s2.on-opened 2
     s2.handle MdnsService.SET-HOSTNAME-INDEX "device.local" --client=2 --gid=0
     
     // Probing takes ~1s + announcing ~1s + extra margin.

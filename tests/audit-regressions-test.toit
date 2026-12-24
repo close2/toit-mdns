@@ -140,7 +140,9 @@ test-two-established-only-one-renames port/int:
   p1 := MdnsServiceProvider --port=port --local-ip=(net.IpAddress.parse "127.0.0.10")
   p2 := MdnsServiceProvider --port=port --local-ip=(net.IpAddress.parse "127.0.0.20")
   try:
+    p1.on-opened 1
     p1.handle MdnsService.SET-HOSTNAME-INDEX "clash.local" --client=1 --gid=0
+    p2.on-opened 2
     p2.handle MdnsService.SET-HOSTNAME-INDEX "clash.local" --client=2 --gid=0
     m1/StateManager := p1.managers_["clash.local"]
     m2/StateManager := p2.managers_["clash.local"]
@@ -259,6 +261,7 @@ test-invalid-names-rejected port/int:
     expect-throws: client.set-hostname "a.b.local"
     expect-throws: client.set-hostname "no-suffix"
     expect-throws:
+      provider.on-opened 99
       provider.handle MdnsService.SET-HOSTNAME-INDEX "bad..local" --client=99 --gid=0
     expect-throws:
       provider.handle MdnsService.REGISTER-INDEX ["badtype", 80, null, "ok", "names-host.local"] --client=99 --gid=0

@@ -7,6 +7,7 @@ machines across one or more client containers.
 */
 
 import log
+import monitor
 import net
 import net.modules.dns
 import system.services
@@ -44,6 +45,7 @@ class MdnsServiceProvider extends services.ServiceProvider
   static MAX-PENDING-PER-CLIENT_ ::= 4
   static MAX-LOOKUP-TIMEOUT-US_ ::= 60_000_000
 
+  clients_/Set := {}                  // Ids of the open clients.
   managers_/Map := {:}                // lowercased hostname -> StateManager
   manager-refs_/Map := {:}            // lowercased hostname -> int
   client-commitments_/Map := {:}      // client-id -> lowercased hostname
@@ -51,6 +53,9 @@ class MdnsServiceProvider extends services.ServiceProvider
   service-owners_/Map := {:}          // service-key -> client-id
   client-pending-lookups_/Map := {:}  // client-id -> int
 
+  // Opening a network can take a while. Without the mutex, clients that connect
+  // in the meantime would open their own socket.
+  socket-mutex_/monitor.Mutex ::= monitor.Mutex
   socket_/MdnsSocket? := null
   cache_/MdnsCache? := null
   query-engine_/QueryEngine? := null
@@ -77,6 +82,7 @@ class MdnsServiceProvider extends services.ServiceProvider
     provides MdnsService.SELECTOR --handler=this
 
   on-opened client/int -> none:
+    clients_.add client
     ensure-socket_
 
   on-closed client/int -> none:
@@ -225,31 +231,50 @@ class MdnsServiceProvider extends services.ServiceProvider
     service-owners_.remove entry.service-key
     return manager.unregister-service entry.type --name=entry.instance-name
 
-  unregister-client-services_ client/int -> none:
-    owned/Map? := client-services_.get client
-    if not owned: return
+  /**
+  Removes the hostname and the services of the $client from all maps.
+
+  Returns a lambda that sends the goodbyes. Sending can yield to other tasks.
+    These must neither see a manager that is about to stop, nor release the
+    same hostname a second time. The caller must therefore finish its own
+    updates of the maps before it calls the lambda.
+  */
+  release-hostname_ client/int -> Lambda:
+    key := client-commitments_.get client
+    if not key: return :: null
+    client-commitments_.remove client
+    services/Map := client-services_.get client --if-absent=: {:}
     client-services_.remove client
-    committed-key := client-commitments_.get client
-    manager/StateManager? := committed-key ? (managers_.get committed-key) : null
-    owned.do: | _ entry/RegisteredEntry_ |
-      if (service-owners_.get entry.service-key) == client:
-        service-owners_.remove entry.service-key
-      if manager:
+
+    manager/StateManager := managers_[key]
+    refs := manager-refs_[key] - 1
+    if refs == 0:
+      managers_.remove key
+      manager-refs_.remove key
+      services.do --keys: service-owners_.remove it
+      // This also sends the goodbyes of the services.
+      return :: manager.stop
+
+    manager-refs_[key] = refs
+    return ::
+      services.do: | service-key entry/RegisteredEntry_ |
+        // Give up the ownership as late as possible. Otherwise another client
+        // could register the service just before it is unregistered here.
+        service-owners_.remove service-key
         manager.unregister-service entry.type --name=entry.instance-name
 
   client-set-hostname_ client/int name/string -> none:
     names.validate-hostname name
     ensure-socket_
+    // The client might have disappeared while the socket was opened.
+    if not clients_.contains client: throw "CLIENT_CLOSED"
+
     key := name.to-ascii-lower
-
-    old-key := client-commitments_.get client
-    if old-key == key: return
-    if old-key:
-      unregister-client-services_ client
-      decrement-ref_ old-key
-
+    if (client-commitments_.get client) == key: return
+    send-goodbyes := release-hostname_ client
     client-commitments_[client] = key
     increment-ref_ key name
+    send-goodbyes.call
 
   client-get-hostname_ client/int -> string:
     committed-key := client-commitments_.get client
@@ -288,15 +313,16 @@ class MdnsServiceProvider extends services.ServiceProvider
       old-name/string
       new-name/string -> string:
     old-key := old-name.to-ascii-lower
+    // Nothing to update if the manager was already released.
+    if (managers_.get old-key) != manager: return new-name
     candidate := new-name
     new-key := candidate.to-ascii-lower
     while new-key != old-key and (managers_.contains new-key):
       candidate = cm.resolve-probing-conflict candidate
       new-key = candidate.to-ascii-lower
     if new-key != old-key:
-      if (managers_.get old-key) == manager:
-        managers_.remove old-key
-        managers_[new-key] = manager
+      managers_.remove old-key
+      managers_[new-key] = manager
       refs := manager-refs_.get old-key
       if refs != null:
         manager-refs_.remove old-key
@@ -320,29 +346,11 @@ class MdnsServiceProvider extends services.ServiceProvider
           client-services_[cid] = rekeyed
     return candidate
 
-  decrement-ref_ key/string -> none:
-    curr := manager-refs_.get key
-    if not curr:
-      log.warn "mDNS decrement-ref_ with no current count" --tags={"name": key}
-      return
-
-    new-count := curr - 1
-    if new-count <= 0:
-      manager/StateManager? := managers_.get key
-      if manager:
-        manager.stop
-        managers_.remove key
-      manager-refs_.remove key
-    else:
-      manager-refs_[key] = new-count
-
   cleanup-client_ client/int -> none:
+    clients_.remove client
     client-pending-lookups_.remove client
-    unregister-client-services_ client
-    key := client-commitments_.get client
-    if key:
-      client-commitments_.remove client
-      decrement-ref_ key
+    // Say goodbye even if the current task is canceled.
+    critical-do: (release-hostname_ client).call
 
   ensure-socket_ -> none:
     if socket_ and not socket_.is-closed: return
@@ -379,37 +387,56 @@ class MdnsServiceProvider extends services.ServiceProvider
       log.info "Local IP changed; updating mDNS responders"
           --tags={"old": resolved-local-ip_, "new": new-ip}
       resolved-local-ip_ = new-ip
-      managers_.do: | _ manager/StateManager |
-        manager.update-network socket_ new-ip
+      // Iterate over a copy, since the managers may send, which can yield.
+      socket := socket_
+      managers_.values.do: | manager/StateManager |
+        manager.update-network socket new-ip
 
+  /**
+  Opens the socket, unless another task has already done so.
+
+  Throws if the provider is closed.
+  */
   open-socket-and-bind_ -> none:
+    socket-mutex_.do:
+      if closed_: throw "CLOSED"
+      if not socket_ or socket_.is-closed: open-socket_
+
+  open-socket_ -> none:
     network := net.open
     new-socket/MdnsSocket? := null
+    ip/net.IpAddress? := null
+    successful := false
     try:
       new-socket = MdnsSocket --network=network --group=group --port=port
-      socket_ = new-socket
-      resolved-local-ip_ = local-ip or network.address
+      ip = local-ip or network.address
+      // The provider might have been closed in the meantime.
+      if closed_: throw "CLOSED"
 
       if not cache_: cache_ = MdnsCache --max-bytes=cache-max-bytes
       if query-engine_:
-        query-engine_.update-socket socket_
+        query-engine_.update-socket new-socket
       else:
-        query-engine_ = QueryEngine socket_ cache_
-
-      managers_.do: | _ manager/StateManager |
-        manager.update-network socket_ resolved-local-ip_
-
-      new-socket = null
+        query-engine_ = QueryEngine new-socket cache_
+      resolved-local-ip_ = ip
+      socket_ = new-socket
+      successful = true
     finally:
-      if new-socket:
-        new-socket.close
-        socket_ = null
-        network.close
+      if not successful:
+        // The socket owns the network, if there is a socket.
+        critical-do:
+          if new-socket: new-socket.close
+          else: network.close
+
+    // Iterate over a copy, since the managers may send, which can yield.
+    managers_.values.do: | manager/StateManager |
+      manager.update-network new-socket ip
 
   receive-loop_ -> none:
     while not closed_:
+      socket := socket_
       exception := catch:
-        datagram := socket_.receive
+        datagram := socket.receive
         if closed_: return
         if not datagram: continue
 
@@ -458,10 +485,11 @@ class MdnsServiceProvider extends services.ServiceProvider
       if exception:
         if closed_: return
         log.warn "mDNS receive error; resetting socket" --tags={"error": exception}
-        broken := socket_
-        socket_ = null
-        resolved-local-ip_ = null
-        if broken: catch: broken.close
+        if socket: catch: socket.close
+        // Don't touch the socket if $ensure-socket_ has already replaced it.
+        if socket_ == socket:
+          socket_ = null
+          resolved-local-ip_ = null
 
         // If no managers or active queries remain, exit cleanly and let the
         // next client request re-initialize lazily via ensure-socket_.
@@ -477,26 +505,36 @@ class MdnsServiceProvider extends services.ServiceProvider
           if closed_: return
           reopen-err := catch:
             open-socket-and-bind_
+          if closed_: return
           if reopen-err:
             log.warn "mDNS socket reopen retry failed" --tags={"error": reopen-err}
             backoff-ms = min (backoff-ms * 2) 10_000
 
+  /**
+  Stops all responders, wakes all pending lookups, and closes the socket.
+
+  A closed provider can't be used anymore. If it was installed, then it must
+    also be uninstalled.
+  */
   close -> none:
     if closed_: return
     closed_ = true
-    managers_.do: | _ manager/StateManager |
-      manager.stop
-    if query-engine_:
-      query-engine_.close
-    if ip-refresh-task_:
-      ip-refresh-task_.cancel
-      ip-refresh-task_ = null
-    if receive-task_:
-      receive-task_.cancel
-      receive-task_ = null
-    if socket_:
-      socket_.close
-      socket_ = null
+    // Say goodbye and release the resources even if the current task is canceled.
+    critical-do:
+      // Iterate over a copy, since the managers send, which can yield.
+      managers_.values.do: | manager/StateManager |
+        manager.stop
+      if query-engine_:
+        query-engine_.close
+      if ip-refresh-task_:
+        ip-refresh-task_.cancel
+        ip-refresh-task_ = null
+      if receive-task_:
+        receive-task_.cancel
+        receive-task_ = null
+      if socket_:
+        socket_.close
+        socket_ = null
 
   lookup name/string -> List
       --accept-ipv4/bool
@@ -533,8 +571,13 @@ class MdnsServiceProvider extends services.ServiceProvider
 
   connect-locally -> MdnsService:
     id := local-client-counter_--
-    on-opened id
-    return DirectMdnsService_ this id
+    successful := false
+    try:
+      on-opened id
+      successful = true
+      return DirectMdnsService_ this id
+    finally:
+      if not successful: clients_.remove id
 
 
 class DirectMdnsService_ implements MdnsService:

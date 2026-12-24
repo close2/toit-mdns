@@ -148,6 +148,7 @@ test-close-closes-network port/int:
 
   20.repeat: | i |
     p := MdnsServiceProvider --port=(port + 50 + i)
+    p.on-opened 1
     p.handle MdnsService.SET-HOSTNAME-INDEX "churn-$(i).local" --client=1 --gid=0
     p.close
 
