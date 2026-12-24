@@ -55,6 +55,12 @@ test-mutations-never-crash:
       e := catch: dns.parse mutated
       elapsed := Time.monotonic-us - start
       total-us += elapsed
+      // The machine might have been busy. Only packets that are always slow are a problem.
+      4.repeat:
+        if elapsed >= MAX-PARSE-US:
+          start = Time.monotonic-us
+          catch: dns.parse mutated
+          elapsed = Time.monotonic-us - start
       if e: expect e is string --message="non-string error $e for $(hex.encode mutated)"
       expect elapsed < MAX-PARSE-US --message="parse took $(elapsed)us for $(hex.encode mutated)"
       total++

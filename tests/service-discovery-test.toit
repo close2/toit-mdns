@@ -16,10 +16,12 @@ test-service-discovery:
   
   // 1. Start Server A (Provider)
   server-a := MdnsServiceProvider --port=TEST-PORT
+  server-a.on-opened 1
   server-a.handle MdnsService.SET-HOSTNAME-INDEX "server-inc.local" --client=1 --gid=0
   
   // 2. Start Server B (Browsing Client)
   server-b := MdnsServiceProvider --port=TEST-PORT
+  server-b.on-opened 2
   server-b.handle MdnsService.SET-HOSTNAME-INDEX "client-browser.local" --client=2 --gid=0
   
   try:
@@ -64,7 +66,7 @@ test-service-discovery:
     // 5. Resolve the Instance
     print "Resolving Instance $ptr-data..."
     instance-results := server-b.lookup ptr-data
-        --record-types=(dns.RECORD-SRV | dns.RECORD-TXT)
+        --record-types={dns.RECORD-SRV, dns.RECORD-TXT}
         --timeout-us=2_000_000
         
     found-srv := false

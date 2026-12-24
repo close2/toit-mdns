@@ -23,6 +23,16 @@ import net.modules.dns
 /// DNSSEC / mDNS NSEC record type (RFC 4034 / RFC 6762 §6.1).
 RECORD-NSEC ::= 47
 
+/// The record types that can be looked up, in the order in which they are queried.
+LOOKUP-TYPES ::= [
+  dns.RECORD-A,
+  dns.RECORD-AAAA,
+  dns.RECORD-CNAME,
+  dns.RECORD-TXT,
+  dns.RECORD-SRV,
+  dns.RECORD-PTR,
+]
+
 /// Maximum uncompressed wire domain-name length in octets (RFC 1035 §2.3.4).
 MAX-NAME-LENGTH_ ::= 255
 /// Maximum compression-pointer jumps permitted while decoding one name.
@@ -91,6 +101,28 @@ class NsecResource extends dns.Resource:
     if last-nz < 0: return #[0]
     if last-nz + 1 == raw.size: return raw
     return raw[..last-nz + 1]
+
+/**
+Converts the $types argument of a lookup to a list of $LOOKUP-TYPES.
+
+The $types are either a collection of `dns.RECORD-*` constants, or a single
+  constant. The type `dns.RECORD-ANY` stands for all $LOOKUP-TYPES.
+
+Clients that were built against version 0.2 of the mDNS service API send the
+  bitwise-or of the constants. This is ambiguous, as the constants are numbers
+  and not flags. For these, the result contains all types that could have been
+  meant, unless the number is itself a type.
+*/
+normalize-lookup-types types -> List:
+  if types is int:
+    if LOOKUP-TYPES.contains types: return [types]
+    return LOOKUP-TYPES.filter: types & it == it
+  if types is not Collection: throw "INVALID_ARGUMENT"
+  types.do: | type |
+    if type == dns.RECORD-ANY: return LOOKUP-TYPES
+    if not LOOKUP-TYPES.contains type:
+      throw "INVALID_ARGUMENT: unsupported record type: $type"
+  return LOOKUP-TYPES.filter: types.contains it
 
 /**
 Fast zero-allocation check on a raw UDP payload before full parsing.

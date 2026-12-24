@@ -20,9 +20,11 @@ test-service-instance-conflict:
   // Two providers with DIFFERENT hostnames so the only conflict is the
   // shared service instance name "Web._http._tcp.local".
   s1 := MdnsServiceProvider --port=port
+  s1.on-opened 1
   s1.handle MdnsService.SET-HOSTNAME-INDEX "alpha.local" --client=1 --gid=0
 
   s2 := MdnsServiceProvider --port=port --local-ip=(net.IpAddress.parse "1.2.3.4")
+  s2.on-opened 2
   s2.handle MdnsService.SET-HOSTNAME-INDEX "bravo.local" --client=2 --gid=0
 
   try:

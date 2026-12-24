@@ -1,5 +1,30 @@
 # Changelog
 
+## v2.1.0
+
+### Compatibility
+- **Service API**: The minor version of `MdnsService.SELECTOR` is now `3`. Clients of this version need a provider of this version, so update the provider container first. Old clients work with a new provider, but a combined lookup of `PTR` and `TXT` is read as `AAAA`.
+- **New errors**: A closed provider throws `"CLOSED"` instead of opening a new socket. Looking up an unsupported record type throws `"INVALID_ARGUMENT"`.
+
+### Security & Memory
+- A client can no longer take away the hostname of another client by changing its own hostname several times at once (#19).
+- Registering a service with a different case no longer bypasses the quotas (#20).
+- A client can no longer change a service of another client that was renamed because of a conflict (#20).
+- Fixed leaked sockets and networks when clients connect at the same time, or when opening the socket fails (#19).
+- Hostnames of clients that disappear during a request are released (#19).
+- TXT entries are encoded once per registration, not for each packet (#20).
+
+### Bug Fixes
+- Lookups only ask for, and return, the requested record types. `SRV` lookups also asked for `A`, and `AAAA` lookups also for `TXT` and `PTR` (#17).
+- `dns.RECORD-ANY` and `dns.RECORD-CNAME` can be looked up (#17).
+- Cached records follow goodbyes and changes even if no lookup is pending (#18).
+- The cache is cleared when the socket is replaced (#18).
+- Known answers with less than half of their TTL left are not sent (RFC 6762 §7.1) (#18).
+- Registering a service again after a hostname conflict updates it instead of adding a second one, and changes to a reused TXT map are announced (#20).
+- Renaming a service avoids the names of other services of the same host (#20).
+- Goodbyes are sent even if the client is closed in a canceled task (#19).
+- The default hostname works if the hostname of the system contains a dot (#21).
+
 ## v2.0.0
 
 ### Breaking Changes

@@ -57,7 +57,13 @@ class MdnsSocket:
         --reuse-port
         --loopback
         --ttl=MDNS-MULTICAST-TTL
-    socket_.multicast-add-membership group
+    successful := false
+    try:
+      socket_.multicast-add-membership group
+      successful = true
+    finally:
+      // The $network is still the responsibility of the caller.
+      if not successful: critical-do: socket_.close
     catch: max-payload-size_ = min dns.MAX-MDNS-PACKET-SIZE socket_.mtu
 
   /** Sends $packet to $remote (defaults to the mDNS multicast group). */

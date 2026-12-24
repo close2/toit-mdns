@@ -21,7 +21,7 @@ interface MdnsService:
   static SELECTOR ::= ServiceSelector
       --uuid="3d63eed1-785e-43e4-878f-204e4cd390ff"  // Random UUID.
       --major=0
-      --minor=2
+      --minor=3
 
   /// Looks up IPv4/IPv6 addresses matching `dns.dns-lookup` arguments.
   lookup name/string -> any
@@ -30,9 +30,15 @@ interface MdnsService:
       --timeout-us/int
   static LOOKUP-INDEX ::= 100
 
-  /// Looks up records for specific $record-types.
+  /**
+  Looks up records for specific $record-types.
+
+  The $record-types are a collection of `dns.RECORD-*` constants, or a single
+    constant. The constants are numbers, not flags. Do not combine them
+    with `|`.
+  */
   lookup name/string -> any
-      --record-types/int
+      --record-types
       --timeout-us/int
   static LOOKUP-DETAILED-INDEX ::= 101
 

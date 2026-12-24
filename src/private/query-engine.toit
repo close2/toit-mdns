@@ -34,14 +34,29 @@ class QueryEngine:
   socket_/MdnsSocket := ?
   cache_/MdnsCache
   pending_/Map := {:}          // lowercased name -> List<PendingQuery_>
-  last-query-sent_/Map := {:}  // "name:mask" -> monotonic-us
+  last-query-sent_/Map := {:}  // "name:types" -> monotonic-us
   closed_/bool := false
 
   constructor .socket_ .cache_:
 
-  /** Replaces the underlying multicast socket after a network reset. */
+  /**
+  Replaces the underlying multicast socket after a network reset.
+
+  Clears the cache, since updates might have been missed in the meantime, and
+    the device might be on a different network now.
+  */
   update-socket socket/MdnsSocket -> none:
     socket_ = socket
+    cache_.clear
+
+  /**
+  Whether incoming responses must be given to $process-packet.
+
+  This is also the case if no lookup is pending, as responses may update or
+    remove cached records.
+  */
+  needs-responses -> bool:
+    return has-pending or not cache_.is-empty
 
   /** Closes the query engine and wakes all pending lookups immediately. */
   close -> none:
@@ -56,22 +71,28 @@ class QueryEngine:
   has-pending -> bool:
     return not pending_.is-empty
 
+  /**
+  Looks up the records of $name with the given $record-types.
+
+  See $dns-helper.normalize-lookup-types for the accepted $record-types.
+  */
   lookup name/string -> List
-      --record-types/int
+      --record-types
       --timeout-us/int:
     name = name.to-ascii-lower
-    if closed_ or record-types == 0 or timeout-us <= 0: return []
+    types := dns-helper.normalize-lookup-types record-types
+    if closed_ or types.is-empty or timeout-us <= 0: return []
 
-    is-ptr-browse := record-types == dns.RECORD-PTR
+    is-ptr-browse := types == [dns.RECORD-PTR]
 
     // 1. For unique record lookups, return immediately on positive or NSEC cache hit.
     if not is-ptr-browse:
-      answers := search-cache_ name record-types
+      answers := search-cache_ name types
       if not answers.is-empty: return answers
-      if is-negatively-cached_ name record-types: return []
+      if is-negatively-cached_ name types: return []
 
     // 2. Register in-flight pending query so process-packet caches relevant packets.
-    query := PendingQuery_ record-types --shared=is-ptr-browse
+    query := PendingQuery_ types --shared=is-ptr-browse
     listeners := pending_.get name --init=(: [])
     listeners.add query
 
@@ -79,7 +100,7 @@ class QueryEngine:
     retry-interval-us := INITIAL-RETRY-INTERVAL-US_
     // If browsing PTR with pre-existing cached instances, send one Known-Answer
     // query and cap the wait if no additional responder answers quickly.
-    cached-ptr := is-ptr-browse ? (search-cache_ name record-types) : []
+    cached-ptr := is-ptr-browse ? (search-cache_ name types) : []
     if is-ptr-browse and not cached-ptr.is-empty:
       deadline = min deadline (Time.monotonic-us + (min timeout-us 250_000))
 
@@ -89,7 +110,7 @@ class QueryEngine:
         remaining-us := deadline - now
         if remaining-us <= 0: break
 
-        maybe-send-query_ name record-types now
+        maybe-send-query_ name types now
         wait-us := min retry-interval-us remaining-us
 
         catch --unwind=(: it != "DEADLINE_EXCEEDED"):
@@ -101,11 +122,11 @@ class QueryEngine:
               extra-us := min BROWSE-AGGREGATION-US_ (deadline - Time.monotonic-us)
               if extra-us > 0:
                 sleep (Duration --us=extra-us)
-              return closed_ ? [] : (search-cache_ name record-types)
+              return closed_ ? [] : (search-cache_ name types)
             return first
         if closed_: return []
         if query.latch.has-value:
-          return is-ptr-browse ? (search-cache_ name record-types) : query.latch.get
+          return is-ptr-browse ? (search-cache_ name types) : query.latch.get
 
         retry-interval-us *= 2
     finally:
@@ -113,13 +134,13 @@ class QueryEngine:
       if listeners.is-empty: pending_.remove name
       prune-query-timestamps_
 
-    return search-cache_ name record-types
+    return search-cache_ name types
 
   /**
   Processes a validated mDNS response packet from the socket receive loop.
   */
   process-packet packet/dns.DecodedPacket -> none:
-    if pending_.is-empty: return
+    if not needs-responses: return
 
     if not (cache-relevant-records_ packet): return
 
@@ -132,6 +153,16 @@ class QueryEngine:
           else if not query.shared and (is-negatively-cached_ name query.record-types):
             query.latch.set []
 
+  /**
+  Caches the records of $packet that belong to a pending lookup, and updates
+    the ones that are already cached.
+
+  Without the latter, a cached record would stay valid until its TTL expires,
+    even if its owner has sent a goodbye (RFC 6762 §10.1), or has replaced it
+    (RFC 6762 §10.2).
+
+  Returns whether the packet has records for a pending lookup.
+  */
   cache-relevant-records_ packet/dns.DecodedPacket -> bool:
     level1 := []
     any-relevant := false
@@ -141,8 +172,6 @@ class QueryEngine:
         target := target-of-link_ res
         if target and not (name-in-list_ level1 target):
           level1.add target
-    if not any-relevant: return false
-
     level2 := []
     if not level1.is-empty:
       do-packet-resources_ packet: | res/dns.Resource |
@@ -152,9 +181,12 @@ class QueryEngine:
             level2.add target
 
     do-packet-resources_ packet: | res/dns.Resource |
-      if (is-pending-name_ res.name) or (name-in-list_ level1 res.name) or (name-in-list_ level2 res.name):
+      if (is-pending-name_ res.name) or
+          (name-in-list_ level1 res.name) or
+          (name-in-list_ level2 res.name) or
+          (cache_.contains res.name res.type):
         cache_.add res
-    return true
+    return any-relevant
 
   do-packet-resources_ packet/dns.DecodedPacket [block] -> none:
     packet.resources.do block
@@ -178,30 +210,18 @@ class QueryEngine:
       return (res as dns.StringResource).value
     return null
 
-  maybe-send-query_ name/string record-types/int now/int -> none:
+  maybe-send-query_ name/string types/List now/int -> none:
     if socket_.is-closed: return
-    key := "$name:$record-types"
+    key := "$name:$types"
     last := last-query-sent_.get key
     if last and (now - last) < MIN-QUERY-INTERVAL-US_: return
 
-    questions := []
+    questions := types.map: dns.Question name it
     known-answers := []
-    add-type := : | rr-type/int |
-      if record-types & rr-type != 0:
-        questions.add (dns.Question name rr-type)
-        if known-answers.size < MAX-KNOWN-ANSWERS_:
-          ka := cache_.lookup-known-answers name rr-type
-          ka.do:
-            if known-answers.size < MAX-KNOWN-ANSWERS_:
-              known-answers.add it
-
-    add-type.call dns.RECORD-A
-    add-type.call dns.RECORD-AAAA
-    add-type.call dns.RECORD-TXT
-    add-type.call dns.RECORD-SRV
-    add-type.call dns.RECORD-PTR
-
-    if questions.is-empty: return
+    types.do: | type/int |
+      known-answers.add-all (cache_.lookup-known-answers name type)
+    if known-answers.size > MAX-KNOWN-ANSWERS_:
+      known-answers = known-answers[..MAX-KNOWN-ANSWERS_]
 
     last-query-sent_[key] = now
     packets/List? := null
@@ -224,30 +244,15 @@ class QueryEngine:
     cutoff := Time.monotonic-us - 10_000_000
     last-query-sent_.filter --in-place: | _ ts/int | ts > cutoff
 
-  is-negatively-cached_ name/string record-types/int -> bool:
+  is-negatively-cached_ name/string types/List -> bool:
     nsecs := cache_.lookup name dns-helper.RECORD-NSEC
     if nsecs.is-empty: return false
     nsec := nsecs[0] as dns-helper.NsecResource
-    if record-types & dns.RECORD-A != 0 and (nsec.has-type dns.RECORD-A): return false
-    if record-types & dns.RECORD-AAAA != 0 and (nsec.has-type dns.RECORD-AAAA): return false
-    if record-types & dns.RECORD-TXT != 0 and (nsec.has-type dns.RECORD-TXT): return false
-    if record-types & dns.RECORD-SRV != 0 and (nsec.has-type dns.RECORD-SRV): return false
-    if record-types & dns.RECORD-PTR != 0 and (nsec.has-type dns.RECORD-PTR): return false
-    return true
+    return not types.any: nsec.has-type it
 
-  search-cache_ name/string record-types/int -> List:
+  search-cache_ name/string types/List -> List:
     results := []
-    if record-types & dns.RECORD-A != 0:
-      results.add-all (cache_.lookup name dns.RECORD-A)
-    if record-types & dns.RECORD-AAAA != 0:
-      results.add-all (cache_.lookup name dns.RECORD-AAAA)
-    if record-types & dns.RECORD-TXT != 0:
-      results.add-all (cache_.lookup name dns.RECORD-TXT)
-    if record-types & dns.RECORD-SRV != 0:
-      results.add-all (cache_.lookup name dns.RECORD-SRV)
-    if record-types & dns.RECORD-PTR != 0:
-      results.add-all (cache_.lookup name dns.RECORD-PTR)
-
+    types.do: results.add-all (cache_.lookup name it)
     return serialize-results_ results
 
   serialize-results_ resources/List -> List:
@@ -267,7 +272,7 @@ class QueryEngine:
 
 class PendingQuery_:
   latch/Latch := Latch
-  record-types/int
+  record-types/List
   shared/bool
 
   constructor .record-types --.shared/bool=false:
