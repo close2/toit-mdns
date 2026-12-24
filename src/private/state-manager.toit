@@ -143,21 +143,22 @@ class StateManager:
     if name: assert: names.validate-instance-name name
     assert: names.validate-txt txt
     instance-name := name or hostname_[..hostname_.size - 6]
+    // Encode the map now. The caller might change it later.
+    txt-entries := build-txt-list_ txt
     // Dedup across reconnects: match both original-instance-name and the
     // conflict-renamed instance-name so re-registering after a rename keeps
     // the conflict-resolved name stable without duplicating entries.
     services_.size.repeat: | i |
       existing/RegisteredService := services_[i]
-      if (dns.name-equals existing.type type) and
-          (existing.original-instance-name == instance-name or existing.instance-name == instance-name):
-        if existing.port == port and (txt-equals_ existing.txt txt): return
-        services_[i] = RegisteredService type existing.original-instance-name existing.instance-name port txt
+      if existing.matches type instance-name:
+        if existing.port == port and existing.txt == txt-entries: return
+        services_[i] = RegisteredService type existing.original-instance-name existing.instance-name port txt-entries
         if state_ == STATE-ANNOUNCING or state_ == STATE-ESTABLISHED:
           announce-now_
         else:
           enter-probing_
         return
-    services_.add (RegisteredService type instance-name instance-name port txt)
+    services_.add (RegisteredService type instance-name instance-name port txt-entries)
     enter-probing_
 
   /**
@@ -168,23 +169,23 @@ class StateManager:
     target-name := name or hostname_[..hostname_.size - 6]
     services_.size.repeat: | i |
       s/RegisteredService := services_[i]
-      if (dns.name-equals s.type type) and
-          ((dns.name-equals s.original-instance-name target-name) or
-              (dns.name-equals s.instance-name target-name)):
+      if s.matches type target-name:
         services_.remove --at=i
         if not stopped_ and (state_ == STATE-ANNOUNCING or state_ == STATE-ESTABLISHED):
           send-service-goodbye_ s
         return true
     return false
 
-  static txt-equals_ a/Map? b/Map? -> bool:
-    if identical a b: return true
-    if a == null or b == null: return false
-    if a.size != b.size: return false
-    a.do: | key value |
-      if not b.contains key: return false
-      if b[key] != value: return false
-    return true
+  /**
+  Returns the instance name with which the service was registered.
+
+  A service that was renamed because of a conflict is found by both of its
+    names. Returns $name if there is no such service.
+  */
+  registered-instance-name type/string name/string -> string:
+    services_.do: | s/RegisteredService |
+      if s.matches type name: return s.original-instance-name
+    return name
 
   /** Starts the state machine by entering the probing phase. */
   start -> none:
@@ -270,7 +271,7 @@ class StateManager:
       if state_ == STATE-PROBING and dns.is-probe-for decoded s.full-name:
         our-srv-records := [
           dns.SrvResource s.full-name dns.RECORD-SRV 120 false hostname_ 0 0 s.port,
-          dns.TxtResource s.full-name 4500 false (build-txt-list_ s.txt),
+          dns.TxtResource s.full-name 4500 false s.txt,
         ]
         cmp := dns.compare-probe-tiebreak our-srv-records decoded.authorities s.full-name
         if cmp != null and cmp < 0:
@@ -395,6 +396,9 @@ class StateManager:
     record-conflict_
     s/RegisteredService := services_[i]
     new-instance := conflict-manager_.resolve-probing-conflict s.instance-name
+    // Don't take the name of another service of this host.
+    while services_.any (: it != s and it.matches s.type new-instance):
+      new-instance = conflict-manager_.resolve-probing-conflict new-instance
     services_[i] = RegisteredService s.type s.original-instance-name new-instance s.port s.txt
     log.warn "Service-instance renamed"
         --tags={"old": s.instance-name, "new": new-instance}
@@ -446,7 +450,7 @@ class StateManager:
         [dns.Question s.full-name dns.RECORD-ANY --unicast-ok],
         [
           dns.SrvResource s.full-name dns.RECORD-SRV 120 false hostname_ 0 0 s.port,
-          dns.TxtResource s.full-name 4500 false (build-txt-list_ s.txt),
+          dns.TxtResource s.full-name 4500 false s.txt,
         ],
       ]
 
@@ -485,7 +489,7 @@ class StateManager:
     services_.do: | s/RegisteredService |
       answers.add (dns.StringResource s.type-domain dns.RECORD-PTR 4500 false s.full-name)
       answers.add (dns.SrvResource s.full-name dns.RECORD-SRV 120 true hostname_ 0 0 s.port)
-      answers.add (dns.TxtResource s.full-name 4500 true (build-txt-list_ s.txt))
+      answers.add (dns.TxtResource s.full-name 4500 true s.txt)
     return answers
 
   send-announcement_ -> none:
@@ -502,7 +506,7 @@ class StateManager:
     services_.do: | s/RegisteredService |
       records.add (dns.StringResource s.type-domain dns.RECORD-PTR 0 false s.full-name)
       records.add (dns.SrvResource s.full-name dns.RECORD-SRV 0 false hostname_ 0 0 s.port)
-      records.add (dns.TxtResource s.full-name 0 false (build-txt-list_ s.txt))
+      records.add (dns.TxtResource s.full-name 0 false s.txt)
     send-raw_ --queries=[] --records=records --is-response --is-authoritative
 
   send-host-goodbye_ old-hostname/string -> none:
@@ -518,7 +522,7 @@ class StateManager:
     records := [
       dns.StringResource s.type-domain dns.RECORD-PTR 0 false s.full-name,
       dns.SrvResource s.full-name dns.RECORD-SRV 0 false hostname_ 0 0 s.port,
-      dns.TxtResource s.full-name 0 false (build-txt-list_ s.txt),
+      dns.TxtResource s.full-name 0 false s.txt,
     ]
     send-raw_ --queries=[] --records=records --is-response --is-authoritative
 
@@ -621,14 +625,14 @@ class StateManager:
           add-unique-record_ ans-target ptr-answer
           // RFC 6763 §12.1: Include SRV, TXT, and A in the Additional Record Section.
           add-unique-record_ add-target (dns.SrvResource s.full-name dns.RECORD-SRV srv-ttl additional-flush hostname_ 0 0 s.port)
-          add-unique-record_ add-target (dns.TxtResource s.full-name txt-ttl additional-flush (build-txt-list_ s.txt))
+          add-unique-record_ add-target (dns.TxtResource s.full-name txt-ttl additional-flush s.txt)
           add-unique-record_ add-target (legacy-query ? host-a-10_ : host-a-120_)
 
       q-srv := find-question_ query s.full-name dns.RECORD-SRV
       q-txt := find-question_ query s.full-name dns.RECORD-TXT
       if q-srv or q-txt:
         srv-rec := dns.SrvResource s.full-name dns.RECORD-SRV srv-ttl additional-flush hostname_ 0 0 s.port
-        txt-rec := dns.TxtResource s.full-name txt-ttl additional-flush (build-txt-list_ s.txt)
+        txt-rec := dns.TxtResource s.full-name txt-ttl additional-flush s.txt
         srv-suppressed := q-srv != null and query != null and
             (dns.has-known-answer query s.full-name dns.RECORD-SRV 120 --record=srv-rec)
         txt-suppressed := q-txt != null and query != null and
@@ -918,16 +922,19 @@ class StateManager:
 class RegisteredService:
   type/string
   original-instance-name/string
+  /// The current name. Differs from the original name after a conflict.
   instance-name/string
   port/int
-  txt/Map?
+  /// The encoded entries of the TXT record.
+  txt/List
   full-name/string
   type-domain/string
-  full-name-lower/string
-  type-domain-lower/string
 
   constructor .type .original-instance-name .instance-name .port .txt:
     full-name = "$(instance-name).$(type).local"
     type-domain = "$(type).local"
-    full-name-lower = full-name.to-ascii-lower
-    type-domain-lower = type-domain.to-ascii-lower
+
+  /** Whether this service has the given $type, and $name as original or current name. */
+  matches type/string name/string -> bool:
+    return (dns.name-equals this.type type) and
+        ((dns.name-equals original-instance-name name) or (dns.name-equals instance-name name))
