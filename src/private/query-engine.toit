@@ -39,9 +39,24 @@ class QueryEngine:
 
   constructor .socket_ .cache_:
 
-  /** Replaces the underlying multicast socket after a network reset. */
+  /**
+  Replaces the underlying multicast socket after a network reset.
+
+  Clears the cache, since updates might have been missed in the meantime, and
+    the device might be on a different network now.
+  */
   update-socket socket/MdnsSocket -> none:
     socket_ = socket
+    cache_.clear
+
+  /**
+  Whether incoming responses must be given to $process-packet.
+
+  This is also the case if no lookup is pending, as responses may update or
+    remove cached records.
+  */
+  needs-responses -> bool:
+    return has-pending or not cache_.is-empty
 
   /** Closes the query engine and wakes all pending lookups immediately. */
   close -> none:
@@ -119,7 +134,7 @@ class QueryEngine:
   Processes a validated mDNS response packet from the socket receive loop.
   */
   process-packet packet/dns.DecodedPacket -> none:
-    if pending_.is-empty: return
+    if not needs-responses: return
 
     if not (cache-relevant-records_ packet): return
 
@@ -132,6 +147,16 @@ class QueryEngine:
           else if not query.shared and (is-negatively-cached_ name query.record-types):
             query.latch.set []
 
+  /**
+  Caches the records of $packet that belong to a pending lookup, and updates
+    the ones that are already cached.
+
+  Without the latter, a cached record would stay valid until its TTL expires,
+    even if its owner has sent a goodbye (RFC 6762 §10.1), or has replaced it
+    (RFC 6762 §10.2).
+
+  Returns whether the packet has records for a pending lookup.
+  */
   cache-relevant-records_ packet/dns.DecodedPacket -> bool:
     level1 := []
     any-relevant := false
@@ -141,8 +166,6 @@ class QueryEngine:
         target := target-of-link_ res
         if target and not (name-in-list_ level1 target):
           level1.add target
-    if not any-relevant: return false
-
     level2 := []
     if not level1.is-empty:
       do-packet-resources_ packet: | res/dns.Resource |
@@ -152,9 +175,12 @@ class QueryEngine:
             level2.add target
 
     do-packet-resources_ packet: | res/dns.Resource |
-      if (is-pending-name_ res.name) or (name-in-list_ level1 res.name) or (name-in-list_ level2 res.name):
+      if (is-pending-name_ res.name) or
+          (name-in-list_ level1 res.name) or
+          (name-in-list_ level2 res.name) or
+          (cache_.contains res.name res.type):
         cache_.add res
-    return true
+    return any-relevant
 
   do-packet-resources_ packet/dns.DecodedPacket [block] -> none:
     packet.resources.do block

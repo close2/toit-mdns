@@ -424,7 +424,7 @@ class MdnsServiceProvider extends services.ServiceProvider
         is-response := (packet-bytes[2] & 0x80) != 0
         if is-response:
           if datagram.address.port != port: continue
-          if managers_.is-empty and (not query-engine_ or not query-engine_.has-pending):
+          if managers_.is-empty and (not query-engine_ or not query-engine_.needs-responses):
             continue
         else:
           if managers_.is-empty: continue

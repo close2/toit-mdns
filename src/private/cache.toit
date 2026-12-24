@@ -47,6 +47,21 @@ class MdnsCache:
   bytes -> int:
     return bytes_
 
+  /** Whether the cache has no entries. */
+  is-empty -> bool:
+    cleanup_
+    return records_.is-empty
+
+  /** Whether the cache has entries for the given $name and $type. */
+  contains name/string type/int -> bool:
+    cleanup_
+    return records_.contains (build-key_ name type dns.CLASS-INTERNET)
+
+  /** Removes all entries. */
+  clear -> none:
+    records_.clear
+    bytes_ = 0
+
   /**
   Adds or refreshes $record in the cache.
 
@@ -105,7 +120,8 @@ class MdnsCache:
   /**
   Returns unexpired records cloned with their remaining TTL in whole seconds
   and `flush = false`, suitable for populating a query's Known-Answer section
-  per RFC 6762 §7.1.
+  per RFC 6762 §7.1. Records that have less than half of their TTL left are
+  not included, as the query should refresh them.
   */
   lookup-known-answers name/string type/int -> List:
     cleanup_
@@ -116,7 +132,7 @@ class MdnsCache:
     list.do: | entry/CacheEntry |
       remaining-s := (entry.expiry - now) / 1_000_000
       // Goodbye entries (<= 1s left) must not be placed in Known-Answers.
-      if entry.record.ttl > 0 and remaining-s >= 2:
+      if entry.record.ttl > 0 and remaining-s >= 2 and remaining-s * 2 >= entry.record.ttl:
         cloned := clone-with-ttl_ entry.record remaining-s
         if cloned: result.add cloned
     return result
