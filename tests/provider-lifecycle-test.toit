@@ -49,7 +49,7 @@ expect-commitments provider/MdnsServiceProvider expected/Map -> none:
   expected.do --values: refs.update it --init=0: it + 1
   expect-structural-equals refs provider.manager-refs_
   expect-equals refs.size provider.managers_.size
-  refs.do --keys: expect-not provider.managers_[it].stopped_
+  refs.do --keys: expect provider.managers_[it].state_ != StateManager.STATE-STOPPED
 
 /** Checks that no socket is left on the test port. */
 expect-port-is-free -> none:

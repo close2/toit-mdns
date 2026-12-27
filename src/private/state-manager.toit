@@ -2,12 +2,15 @@
 mDNS state management and RFC 6762 / RFC 6763 compliant responder.
 
 Manages the lifecycle of hostname claims and service registrations through
-a three-state machine: `PROBING -> ANNOUNCING -> ESTABLISHED`.
+a state machine: `PROBING -> ANNOUNCING -> ESTABLISHED`. See $ManagerState for
+the classes of the states.
 */
 
 import log
 import net
 import net.modules.dns
+import statemachine show *
+
 import .mdns-socket
 import .dns-helper as dns
 import .ip-scope as ip-scope
@@ -26,14 +29,18 @@ class DeferredRecord_:
 mDNS state machine managing hostname claims, service announcements,
 conflict defense, restricted-form `NSEC` negative responses, and
 rate-limited / deferred multicast transmission.
+
+The machine has no state until $start is called, and after $stop.
 */
-class StateManager:
+class StateManager extends Machine:
   /// Currently probing for name availability.
   static STATE-PROBING ::= 0
   /// Successfully probed, announcing presence.
   static STATE-ANNOUNCING ::= 1
   /// Stable state, responding to queries and defending name.
   static STATE-ESTABLISHED ::= 2
+  /// Not started, or stopped.
+  static STATE-STOPPED ::= 3
 
   static CONFLICT-RATE-LIMIT-THRESHOLD_ ::= 15
   static CONFLICT-RATE-LIMIT-WINDOW-US_ ::= 10_000_000  // 10 seconds.
@@ -52,7 +59,6 @@ class StateManager:
   /// Upper bound on tracked source IPs for unicast rate limiting.
   static MAX-UNICAST-RATE-SOURCES_ ::= 16
 
-  state_/int := STATE-PROBING
   socket_/MdnsSocket := ?
   conflict-manager_/ConflictManager
   local-ip_/net.IpAddress := ?
@@ -61,19 +67,10 @@ class StateManager:
   local-prefix-length_/int?
   on-rename_/Lambda?
 
-  probe-count_/int := 0
-  probe-timer_/Task? := null
-  probe-generation_/int := 0
-  first-probe-sent_/bool := false
-  stopped_/bool := false
-
   conflict-count_/int := 0
   conflict-window-start_/int := 0
 
   last-multicast-times_/Map := {:}  // rate-key -> monotonic-us
-  deferred-multicast_/Map := {:}    // rate-key -> DeferredRecord_
-  deferred-send-task_/Task? := null
-  deferred-wakeup-us_/int := 0
   unicast-source-rates_/Map := {:}  // source-ip -> [window-start-us, count]
 
   services_/List := []  // List<RegisteredService>
@@ -88,6 +85,15 @@ class StateManager:
   /** Number of registered services. Exposed for tests. */
   services-count -> int:
     return services_.size
+
+  /** The phase, one of the `STATE-*` constants. Exposed for tests. */
+  state_ -> int:
+    return event: active_ ? active_.phase : STATE-STOPPED
+
+  /** The current state, or null if the machine is stopped. Must be used in $event. */
+  active_ -> ManagerState?:
+    state := current
+    return state and (state as ManagerState)
 
   /**
   Creates a new $StateManager.
@@ -118,20 +124,14 @@ class StateManager:
   restarts probing per RFC 6762 §8.1.
   */
   update-network socket/MdnsSocket local-ip/net.IpAddress -> none:
-    had-announced := state_ == STATE-ANNOUNCING or state_ == STATE-ESTABLISHED
-    old-ip := local-ip_
-    socket_ = socket
-    local-ip_ = local-ip
-    rebuild-host-records_
-    cancel-deferred-multicast_
-    if not stopped_:
-      if had-announced and old-ip != local-ip and not socket_.is-closed:
-        send-raw_
-            --queries=[]
-            --records=[dns.AResource hostname_ 0 old-ip]
-            --is-response
-            --is-authoritative
-      enter-probing_
+    event:
+      old-ip := local-ip_
+      socket_ = socket
+      local-ip_ = local-ip
+      rebuild-host-records_
+      if active_:
+        if old-ip != local-ip: active_.withdraw [dns.AResource hostname_ 0 old-ip]
+        active_.become WaitingToProbe
 
   /**
   Registers a DNS-SD service to be probed and announced.
@@ -142,38 +142,36 @@ class StateManager:
     assert: names.validate-service-type type
     if name: assert: names.validate-instance-name name
     assert: names.validate-txt txt
-    instance-name := name or hostname_[..hostname_.size - 6]
     // Encode the map now. The caller might change it later.
     txt-entries := build-txt-list_ txt
-    // Dedup across reconnects: match both original-instance-name and the
-    // conflict-renamed instance-name so re-registering after a rename keeps
-    // the conflict-resolved name stable without duplicating entries.
-    services_.size.repeat: | i |
-      existing/RegisteredService := services_[i]
-      if existing.matches type instance-name:
-        if existing.port == port and existing.txt == txt-entries: return
-        services_[i] = RegisteredService type existing.original-instance-name existing.instance-name port txt-entries
-        if state_ == STATE-ANNOUNCING or state_ == STATE-ESTABLISHED:
-          announce-now_
-        else:
-          enter-probing_
-        return
-    services_.add (RegisteredService type instance-name instance-name port txt-entries)
-    enter-probing_
+    event:
+      instance-name := name or hostname_[..hostname_.size - 6]
+      // Dedup across reconnects: match both original-instance-name and the
+      // conflict-renamed instance-name so re-registering after a rename keeps
+      // the conflict-resolved name stable without duplicating entries.
+      services_.size.repeat: | i |
+        existing/RegisteredService := services_[i]
+        if existing.matches type instance-name:
+          if existing.port == port and existing.txt == txt-entries: return
+          services_[i] = RegisteredService type existing.original-instance-name existing.instance-name port txt-entries
+          if active_: active_.announce-change
+          return
+      services_.add (RegisteredService type instance-name instance-name port txt-entries)
+      if active_: active_.become WaitingToProbe
 
   /**
   Unregisters a previously registered service, sending voluntary `TTL=0`
   goodbye records if currently announcing or established.
   */
   unregister-service type/string --name/string?=null -> bool:
-    target-name := name or hostname_[..hostname_.size - 6]
-    services_.size.repeat: | i |
-      s/RegisteredService := services_[i]
-      if s.matches type target-name:
-        services_.remove --at=i
-        if not stopped_ and (state_ == STATE-ANNOUNCING or state_ == STATE-ESTABLISHED):
-          send-service-goodbye_ s
-        return true
+    event:
+      target-name := name or hostname_[..hostname_.size - 6]
+      services_.size.repeat: | i |
+        s/RegisteredService := services_[i]
+        if s.matches type target-name:
+          services_.remove --at=i
+          if active_: active_.withdraw (service-goodbye-records_ s)
+          return true
     return false
 
   /**
@@ -189,44 +187,39 @@ class StateManager:
 
   /** Starts the state machine by entering the probing phase. */
   start -> none:
-    stopped_ = false
-    enter-probing_
+    event:
+      if active_: active_.become WaitingToProbe
+      else: super WaitingToProbe
 
   /**
-  Stops probing/announcing, cancels background tasks, and sends voluntary
+  Stops probing/announcing, cancels background work, and sends voluntary
   `TTL=0` goodbye records (RFC 6762 §10.1) if ownership was announced.
   */
   stop -> none:
-    if stopped_: return
-    was-announced := state_ == STATE-ANNOUNCING or state_ == STATE-ESTABLISHED
-    stopped_ = true
-    probe-generation_++
-    if probe-timer_:
-      probe-timer_.cancel
-      probe-timer_ = null
-    cancel-deferred-multicast_
-    if was-announced:
-      send-goodbye_
+    event:
+      try:
+        if active_: active_.withdraw goodbye-records_
+      finally:
+        super
 
   /**
   Updates the hostname and restarts probing if it changed.
   */
   set-hostname new-hostname/string -> none:
     assert: names.validate-hostname new-hostname
-    if dns.name-equals hostname_ new-hostname: return
-    if not stopped_ and (state_ == STATE-ANNOUNCING or state_ == STATE-ESTABLISHED):
-      send-host-goodbye_ hostname_
-    hostname_ = new-hostname
-    rebuild-host-records_
-    cancel-deferred-multicast_
-    enter-probing_
+    event:
+      if dns.name-equals hostname_ new-hostname: return
+      if active_:
+        active_.withdraw [host-goodbye_]
+        active_.become WaitingToProbe
+      hostname_ = new-hostname
+      rebuild-host-records_
 
   /**
   Processes an incoming mDNS packet for conflict detection, tiebreaking,
   and query responses.
   */
   process-packet decoded/dns.DecodedPacket --source/net.SocketAddress?=null -> none:
-    if stopped_: return
     if source and not (ip-scope.is-local-source source.ip local-ip_ --prefix-length=local-prefix-length_):
       return
     if not dns.is-valid-mdns-message decoded: return
@@ -235,97 +228,41 @@ class StateManager:
     if decoded.is-response and source:
       if source.port != expected-port_: return
 
-    // --- Simultaneous Probe Tiebreaking (RFC 6762 §8.2) ---
-    if state_ == STATE-PROBING and dns.is-probe-for decoded hostname_:
-      our-host-records := [host-a-probe_]
-      cmp := dns.compare-probe-tiebreak our-host-records decoded.authorities hostname_
-      if cmp != null and cmp < 0:
-        log.info "Probe tiebreak lost, deferring" --tags={"hostname": hostname_}
-        defer-probing-one-second_
-        return
+    event:
+      if active_: active_.process-packet decoded --source=source
 
-    // RFC 6762 §8.5: Responses received before the first probe packet is
-    // sent MUST be silently ignored.
-    if state_ == STATE-PROBING and not first-probe-sent_: return
+  /** Whether $decoded has a probe for our hostname that wins against ours (RFC 6762 §8.2). */
+  loses-hostname-tiebreak_ decoded/dns.DecodedPacket -> bool:
+    if not dns.is-probe-for decoded hostname_: return false
+    cmp := dns.compare-probe-tiebreak [host-a-probe_] decoded.authorities hostname_
+    return cmp != null and cmp < 0
 
-    // --- Hostname conflict detection across all response sections (RFC 6762 §9) ---
-    if dns.is-authoritative-response-for decoded hostname_:
-      is-conflict := false
-      dns.do-response-records-for decoded hostname_: | res/dns.Resource |
-        if res.type == dns.RECORD-A and res is dns.AResource:
-          addr := (res as dns.AResource).address
-          if addr != local-ip_:
-            is-conflict = true
+  /** Whether $decoded has a probe for the service $s that wins against ours (RFC 6762 §8.2). */
+  loses-service-tiebreak_ s/RegisteredService decoded/dns.DecodedPacket -> bool:
+    if not dns.is-probe-for decoded s.full-name: return false
+    our-srv-records := [
+      dns.SrvResource s.full-name dns.RECORD-SRV 120 false hostname_ 0 0 s.port,
+      dns.TxtResource s.full-name 4500 false s.txt,
+    ]
+    cmp := dns.compare-probe-tiebreak our-srv-records decoded.authorities s.full-name
+    return cmp != null and cmp < 0
 
-      if is-conflict:
-        if state_ == STATE-PROBING:
-          handle-probing-conflict_
-          return
-        else if state_ == STATE-ANNOUNCING or state_ == STATE-ESTABLISHED:
-          restart-probing-keeping-name_
-          return
+  /** Whether somebody else uses our hostname, in any response section (RFC 6762 §9). */
+  has-hostname-conflict_ decoded/dns.DecodedPacket -> bool:
+    if not dns.is-authoritative-response-for decoded hostname_: return false
+    dns.do-response-records-for decoded hostname_: | res/dns.Resource |
+      if res.type == dns.RECORD-A and res is dns.AResource:
+        if (res as dns.AResource).address != local-ip_: return true
+    return false
 
-    // --- Service-instance tiebreaking & conflict detection (RFC 6762 §8 / §9) ---
-    services_.size.repeat: | i |
-      s/RegisteredService := services_[i]
-      if state_ == STATE-PROBING and dns.is-probe-for decoded s.full-name:
-        our-srv-records := [
-          dns.SrvResource s.full-name dns.RECORD-SRV 120 false hostname_ 0 0 s.port,
-          dns.TxtResource s.full-name 4500 false s.txt,
-        ]
-        cmp := dns.compare-probe-tiebreak our-srv-records decoded.authorities s.full-name
-        if cmp != null and cmp < 0:
-          log.info "Service-instance probe tiebreak lost, deferring" --tags={"service": s.full-name}
-          defer-probing-one-second_
-          return
-      if dns.is-authoritative-response-for decoded s.full-name:
-        is-srv-conflict := false
-        dns.do-response-records-for decoded s.full-name: | res/dns.Resource |
-          if res.type == dns.RECORD-SRV and res is dns.SrvResource:
-            srv := res as dns.SrvResource
-            if not (dns.name-equals srv.value hostname_) or srv.port != s.port:
-              is-srv-conflict = true
-        if is-srv-conflict:
-          if state_ == STATE-PROBING:
-            handle-service-conflict_ i
-            return
-          else if state_ == STATE-ANNOUNCING or state_ == STATE-ESTABLISHED:
-            restart-probing-keeping-name_
-            return
-
-    if state_ != STATE-ANNOUNCING and state_ != STATE-ESTABLISHED: return
-
-    if decoded.is-response and not deferred-multicast_.is-empty:
-      suppress-duplicate-deferred_ decoded
-
-    if not decoded.is-response and (has-relevant-question_ decoded):
-      send-response_ decoded --source=source
-
-  suppress-duplicate-deferred_ decoded/dns.DecodedPacket -> none:
-    check := : | res/dns.Resource |
-      if res.type == dns.RECORD-PTR:
-        key := record-rate-key_ res
-        pending/DeferredRecord_? := deferred-multicast_.get key
-        if pending and res.ttl >= pending.record.ttl and
-            (dns.resource-rdata-matches_ res pending.record):
-          deferred-multicast_.remove key
-    decoded.resources.do check
-    decoded.additionals.do check
-
-  defer-probing-one-second_ -> none:
-    record-conflict_
-    probe-generation_++
-    probe-count_ = 0
-    first-probe-sent_ = false
-    my-generation := probe-generation_
-    if probe-timer_: probe-timer_.cancel
-    probe-timer_ = task::
-      try:
-        sleep (Duration --s=1)
-        if not stopped_ and probe-generation_ == my-generation:
-          enter-probing_
-      finally:
-        if probe-timer_ == Task.current: probe-timer_ = null
+  /** Whether somebody else uses the name of the service $s (RFC 6762 §8 / §9). */
+  has-service-conflict_ s/RegisteredService decoded/dns.DecodedPacket -> bool:
+    if not dns.is-authoritative-response-for decoded s.full-name: return false
+    dns.do-response-records-for decoded s.full-name: | res/dns.Resource |
+      if res.type == dns.RECORD-SRV and res is dns.SrvResource:
+        srv := res as dns.SrvResource
+        if not (dns.name-equals srv.value hostname_) or srv.port != s.port: return true
+    return false
 
   has-relevant-question_ query/dns.DecodedPacket -> bool:
     if dns.is-query-for query hostname_: return true
@@ -336,62 +273,24 @@ class StateManager:
       if dns.is-query-for query s.type-domain: return true
     return dns.is-query-for query "_services._dns-sd._udp.local"
 
-  enter-probing_ -> none:
-    if stopped_: return
-    state_ = STATE-PROBING
-    probe-count_ = 0
-    first-probe-sent_ = false
-    probe-generation_++
-    cancel-deferred-multicast_
+  /** Whether there were too many conflicts recently (RFC 6762 §8.1). */
+  is-rate-limited_ -> bool:
+    now := Time.monotonic-us
+    if now - conflict-window-start_ > CONFLICT-RATE-LIMIT-WINDOW-US_:
+      conflict-count_ = 0
+      conflict-window-start_ = now
+    return conflict-count_ >= CONFLICT-RATE-LIMIT-THRESHOLD_
 
-    if probe-timer_: probe-timer_.cancel
-
-    my-generation := probe-generation_
-    probe-timer_ = task::
-      try:
-        now := Time.monotonic-us
-        if now - conflict-window-start_ > CONFLICT-RATE-LIMIT-WINDOW-US_:
-          conflict-count_ = 0
-          conflict-window-start_ = now
-        if conflict-count_ >= CONFLICT-RATE-LIMIT-THRESHOLD_:
-          log.warn "Rate limiting: too many conflicts" --tags={"count": conflict-count_}
-          sleep (Duration --ms=CONFLICT-RATE-LIMIT-DELAY-MS_)
-
-        jitter-ms := random 251
-        sleep (Duration --ms=jitter-ms)
-
-        while not stopped_
-            and probe-generation_ == my-generation
-            and state_ == STATE-PROBING
-            and probe-count_ < 3:
-          probe-count_++
-          first-probe-sent_ = true
-          send-probe_
-          sleep (Duration --ms=250)
-
-        if not stopped_
-            and probe-generation_ == my-generation
-            and state_ == STATE-PROBING:
-          enter-announcing_ my-generation
-      finally:
-        if probe-timer_ == Task.current: probe-timer_ = null
-
-  handle-probing-conflict_ -> none:
-    if probe-timer_: probe-timer_.cancel
+  /** Chooses a new hostname. The caller must restart probing. */
+  handle-hostname-conflict_ -> none:
     record-conflict_
-    old-hostname := hostname_
     candidate := conflict-manager_.resolve-probing-conflict hostname_
     if on-rename_:
-      candidate = on-rename_.call old-hostname candidate
+      candidate = on-rename_.call hostname_ candidate
     hostname_ = candidate
     rebuild-host-records_
-    enter-probing_
 
-  restart-probing-keeping-name_ -> none:
-    log.warn "Conflict detected while established; resetting to probing" --tags={"hostname": hostname_}
-    record-conflict_
-    enter-probing_
-
+  /** Chooses a new name for the service with index $i. The caller must restart probing. */
   handle-service-conflict_ i/int -> none:
     record-conflict_
     s/RegisteredService := services_[i]
@@ -402,19 +301,6 @@ class StateManager:
     services_[i] = RegisteredService s.type s.original-instance-name new-instance s.port s.txt
     log.warn "Service-instance renamed"
         --tags={"old": s.instance-name, "new": new-instance}
-    enter-probing_
-
-  announce-now_ -> none:
-    if stopped_: return
-    probe-generation_++
-    cancel-deferred-multicast_
-    if probe-timer_: probe-timer_.cancel
-    my-generation := probe-generation_
-    probe-timer_ = task::
-      try:
-        enter-announcing_ my-generation
-      finally:
-        if probe-timer_ == Task.current: probe-timer_ = null
 
   record-conflict_ -> none:
     now := Time.monotonic-us
@@ -422,17 +308,6 @@ class StateManager:
       conflict-count_ = 0
       conflict-window-start_ = now
     conflict-count_++
-
-  enter-announcing_ generation/int -> none:
-    state_ = STATE-ANNOUNCING
-    send-announcement_
-    sleep (Duration --s=1)
-    if stopped_ or probe-generation_ != generation: return
-    if state_ == STATE-ANNOUNCING:
-      send-announcement_
-    if not stopped_ and probe-generation_ == generation and state_ == STATE-ANNOUNCING:
-      state_ = STATE-ESTABLISHED
-      log.info "Service established" --tags={"hostname": hostname_, "ip": local-ip_}
 
   send-probe_ -> none:
     if socket_.is-closed: return
@@ -500,31 +375,17 @@ class StateManager:
       last-multicast-times_[record-rate-key_ rec] = now
     send-raw_ --queries=[] --records=answers --is-response --is-authoritative
 
-  send-goodbye_ -> none:
-    if socket_.is-closed: return
+  goodbye-records_ -> List:
     records := [host-goodbye_]
-    services_.do: | s/RegisteredService |
-      records.add (dns.StringResource s.type-domain dns.RECORD-PTR 0 false s.full-name)
-      records.add (dns.SrvResource s.full-name dns.RECORD-SRV 0 false hostname_ 0 0 s.port)
-      records.add (dns.TxtResource s.full-name 0 false s.txt)
-    send-raw_ --queries=[] --records=records --is-response --is-authoritative
+    services_.do: records.add-all (service-goodbye-records_ it)
+    return records
 
-  send-host-goodbye_ old-hostname/string -> none:
-    if socket_.is-closed: return
-    send-raw_
-        --queries=[]
-        --records=[dns.AResource old-hostname 0 local-ip_]
-        --is-response
-        --is-authoritative
-
-  send-service-goodbye_ s/RegisteredService -> none:
-    if socket_.is-closed: return
-    records := [
+  service-goodbye-records_ s/RegisteredService -> List:
+    return [
       dns.StringResource s.type-domain dns.RECORD-PTR 0 false s.full-name,
       dns.SrvResource s.full-name dns.RECORD-SRV 0 false hostname_ 0 0 s.port,
       dns.TxtResource s.full-name 0 false s.txt,
     ]
-    send-raw_ --queries=[] --records=records --is-response --is-authoritative
 
   was-multicast-within-quarter-ttl_ rec/dns.Resource ttl-s/int now/int -> bool:
     last := last-multicast-times_.get (record-rate-key_ rec)
@@ -545,8 +406,10 @@ class StateManager:
   Sends a response to a query, handling QU/legacy unicast, Known-Answer
   Suppression (RFC 6762 §7.1), restricted-form `NSEC` negative answers
   (RFC 6762 §6.1), and rate-limited / deferred multicast transmission.
+
+  The multicast answers are sent by the $claim.
   */
-  send-response_ query/dns.DecodedPacket? --source/net.SocketAddress?=null -> none:
+  send-response_ claim/Claim query/dns.DecodedPacket? --source/net.SocketAddress?=null -> none:
     if socket_.is-closed: return
     unicast-answers := []
     unicast-additionals := []
@@ -685,7 +548,7 @@ class StateManager:
       min-interval := is-probe-query ? PROBE-DEFENSE-RATE-LIMIT-US_ : MULTICAST-RATE-LIMIT-WINDOW-US_
       has-shared := multicast-answers.any: | r/dns.Resource | r.type == dns.RECORD-PTR
       delay-us := (not is-probe-query and has-shared) ? (20_000 + (random 101) * 1_000) : 0
-      enqueue-or-send-multicast_ multicast-answers now
+      claim.enqueue-or-send multicast-answers now
           --additionals=filtered-mcast-add
           --min-interval-us=min-interval
           --delay-us=delay-us
@@ -712,126 +575,6 @@ class StateManager:
     if count >= MAX-UNICAST-PER-SOURCE-PER-SEC_: return false
     entry[1] = count + 1
     return true
-
-  enqueue-or-send-multicast_ records/List now/int
-      --additionals/List=[]
-      --min-interval-us/int
-      --delay-us/int=0 -> none:
-    ready := []
-    attached-adds := false
-    records.do: | rec/dns.Resource |
-      key := record-rate-key_ rec
-      last := last-multicast-times_.get key
-      rate-due := last ? (last + min-interval-us) : now
-      target-due := max rate-due (now + delay-us)
-      if target-due <= now:
-        ready.add rec
-        last-multicast-times_[key] = now
-      else:
-        existing/DeferredRecord_? := deferred-multicast_.get key
-        if existing:
-          effective-due := min existing.due-us target-due
-          merged-adds := (not attached-adds and existing.additionals.is-empty) ? additionals : existing.additionals
-          if not attached-adds and existing.additionals.is-empty and not additionals.is-empty:
-            attached-adds = true
-          deferred-multicast_[key] = DeferredRecord_ rec key effective-due merged-adds
-        else if deferred-multicast_.size < MAX-DEFERRED-RECORDS_:
-          batch-adds := (not attached-adds and not additionals.is-empty) ? additionals : []
-          if not batch-adds.is-empty: attached-adds = true
-          deferred-multicast_[key] = DeferredRecord_ rec key target-due batch-adds
-
-    ready-additionals := []
-    if not ready.is-empty:
-      // Supplemental additional records are included opportunistically when
-      // permitted by the rate limit, and are never deferred into standalone packets.
-      additionals.do: | rec/dns.Resource |
-        key := record-rate-key_ rec
-        last := last-multicast-times_.get key
-        if not last or (now - last) >= min-interval-us:
-          ready-additionals.add rec
-          last-multicast-times_[key] = now
-
-    prune-last-multicast-times_ now
-
-    if not ready.is-empty:
-      send-raw_
-          --queries=[]
-          --records=ready
-          --additionals=ready-additionals
-          --is-response
-          --is-authoritative
-
-    if not deferred-multicast_.is-empty:
-      schedule-deferred-multicast_
-
-  schedule-deferred-multicast_ -> none:
-    earliest-due := int.MAX
-    deferred-multicast_.do: | _ item/DeferredRecord_ |
-      if item.due-us < earliest-due: earliest-due = item.due-us
-    if earliest-due == int.MAX: return
-
-    // If a task is already scheduled to wake at or before earliest-due, let it run.
-    if deferred-send-task_ and deferred-wakeup-us_ <= earliest-due: return
-    if deferred-send-task_:
-      deferred-send-task_.cancel
-      deferred-send-task_ = null
-
-    deferred-wakeup-us_ = earliest-due
-    deferred-send-task_ = task::
-      try:
-        while not stopped_ and not deferred-multicast_.is-empty:
-          next-due := int.MAX
-          deferred-multicast_.do: | _ item/DeferredRecord_ |
-            if item.due-us < next-due: next-due = item.due-us
-          deferred-wakeup-us_ = next-due
-
-          wait-us := next-due - Time.monotonic-us
-          if wait-us > 0:
-            sleep (Duration --us=wait-us)
-          if stopped_ or (state_ != STATE-ANNOUNCING and state_ != STATE-ESTABLISHED):
-            break
-
-          send-now := Time.monotonic-us
-          due-records := []
-          candidate-additionals := []
-          sent-keys := []
-          // Coalesce any record due within 5ms into a single UDP packet.
-          deferred-multicast_.do: | key item/DeferredRecord_ |
-            if item.due-us <= send-now + 5_000:
-              due-records.add item.record
-              last-multicast-times_[key] = send-now
-              sent-keys.add key
-              item.additionals.do: | add-rec/dns.Resource |
-                add-unique-record_ candidate-additionals add-rec
-          sent-keys.do: deferred-multicast_.remove it
-
-          due-additionals := []
-          candidate-additionals.do: | add-rec/dns.Resource |
-            if not (due-records.any (: dns.resource-equals it add-rec)):
-              add-key := record-rate-key_ add-rec
-              last := last-multicast-times_.get add-key
-              if not last or (send-now - last) >= MULTICAST-RATE-LIMIT-WINDOW-US_:
-                due-additionals.add add-rec
-                last-multicast-times_[add-key] = send-now
-
-          if not due-records.is-empty and not socket_.is-closed:
-            send-raw_
-                --queries=[]
-                --records=due-records
-                --additionals=due-additionals
-                --is-response
-                --is-authoritative
-      finally:
-        if deferred-send-task_ == Task.current:
-          deferred-send-task_ = null
-          deferred-wakeup-us_ = 0
-
-  cancel-deferred-multicast_ -> none:
-    deferred-multicast_.clear
-    if deferred-send-task_:
-      deferred-send-task_.cancel
-      deferred-send-task_ = null
-      deferred-wakeup-us_ = 0
 
   send-raw_ -> none
       --queries/List
@@ -918,6 +661,274 @@ class StateManager:
           throw "INVALID_TXT: entry for '$key-str' exceeds 255 octets"
         list.add entry
     return list.is-empty ? [""] : list
+
+/**
+A state of a $StateManager.
+
+- $WaitingToProbe: before the first probe. $Deferring comes before it, if another
+  host won a tiebreak.
+- $Probing: at least one probe was sent.
+- $Announcing, $Established: inside of a $Claim.
+*/
+abstract class ManagerState extends State:
+  constructor --outer/State?=null: super --outer=outer
+
+  manager -> StateManager: return machine as StateManager
+
+  /** One of the `StateManager.STATE-*` constants. */
+  abstract phase -> int
+
+  abstract process-packet decoded/dns.DecodedPacket --source/net.SocketAddress? -> none
+
+  /** Sends the goodbye $records, if the names were announced. */
+  withdraw records/List -> none:
+
+  /** Called when the data of a service has changed, but not its name. */
+  announce-change -> none: become WaitingToProbe
+
+/** A state in which the names don't belong to us yet. */
+abstract class UnclaimedState extends ManagerState:
+  phase: return StateManager.STATE-PROBING
+
+  process-packet decoded/dns.DecodedPacket --source/net.SocketAddress? -> none:
+    // RFC 6762 §8.5: Responses received before the first probe packet is
+    // sent MUST be silently ignored.
+    if manager.loses-hostname-tiebreak_ decoded: defer_ manager.hostname_
+
+  defer_ name/string -> none:
+    log.info "Probe tiebreak lost, deferring" --tags={"name": name}
+    manager.record-conflict_
+    become Deferring
+
+/** Another host won the tiebreak. Gives it time to claim the name (RFC 6762 §8.2). */
+class Deferring extends UnclaimedState:
+  enter: after --s=1:: become WaitingToProbe
+
+/** The random delay before the first probe (RFC 6762 §8.1). Longer after many conflicts. */
+class WaitingToProbe extends UnclaimedState:
+  enter:
+    is-limited := manager.is-rate-limited_
+    delay-ms := (random 251) + (is-limited ? StateManager.CONFLICT-RATE-LIMIT-DELAY-MS_ : 0)
+    after --ms=delay-ms:: become Probing
+    // Last, as logging can be interrupted if the client that caused the change is canceled.
+    if is-limited:
+      log.warn "Rate limiting: too many conflicts" --tags={"count": manager.conflict-count_}
+
+/** Sends three probes. */
+class Probing extends UnclaimedState:
+  probe-count/int := 0
+
+  enter: send-next_
+
+  send-next_ -> none:
+    if probe-count == 3:
+      become (Announcing Claim)
+      return
+    probe-count++
+    manager.send-probe_
+    after --ms=250:: send-next_
+
+  process-packet decoded/dns.DecodedPacket --source/net.SocketAddress? -> none:
+    if manager.loses-hostname-tiebreak_ decoded:
+      defer_ manager.hostname_
+      return
+    if manager.has-hostname-conflict_ decoded:
+      manager.handle-hostname-conflict_
+      become WaitingToProbe
+      return
+    manager.services_.size.repeat: | i |
+      s/RegisteredService := manager.services_[i]
+      if manager.loses-service-tiebreak_ s decoded:
+        defer_ s.full-name
+        return
+      if manager.has-service-conflict_ s decoded:
+        manager.handle-service-conflict_ i
+        become WaitingToProbe
+        return
+
+/** A state inside of a $Claim. */
+abstract class ClaimedState extends ManagerState:
+  claim/Claim
+
+  constructor .claim: super --outer=claim
+
+  withdraw records/List -> none:
+    manager.send-raw_ --queries=[] --records=records --is-response --is-authoritative
+
+  // With a new claim, so that no outdated answers are sent.
+  announce-change -> none: become (Announcing Claim)
+
+  process-packet decoded/dns.DecodedPacket --source/net.SocketAddress? -> none:
+    if manager.has-hostname-conflict_ decoded or
+        (manager.services_.any: manager.has-service-conflict_ it decoded):
+      log.warn "Conflict detected while established; resetting to probing"
+          --tags={"hostname": manager.hostname_}
+      manager.record-conflict_
+      become WaitingToProbe
+      return
+    if decoded.is-response:
+      claim.suppress-duplicates decoded
+    else if manager.has-relevant-question_ decoded:
+      manager.send-response_ claim decoded --source=source
+
+/** Sends two announcements (RFC 6762 §8.3). */
+class Announcing extends ClaimedState:
+  constructor claim/Claim: super claim
+
+  phase: return StateManager.STATE-ANNOUNCING
+
+  enter:
+    // Not directly, as a client that updates a service might be canceled.
+    after::
+      manager.send-announcement_
+      after --s=1::
+        manager.send-announcement_
+        become (Established claim)
+
+/** Answers queries. */
+class Established extends ClaimedState:
+  constructor claim/Claim: super claim
+
+  phase: return StateManager.STATE-ESTABLISHED
+
+  enter:
+    log.info "Service established"
+        --tags={"hostname": manager.hostname_, "ip": manager.local-ip_}
+
+/**
+The outer state of $Announcing and $Established: the names belong to us.
+
+Owns the answers that are multicast later.
+*/
+class Claim extends State:
+  deferred_/Map ::= {:}  // rate-key -> DeferredRecord_
+  // Not a timer of the state ($after), since these can't be canceled, and are
+  // only released when the state is left. That could take months.
+  send-task_/Task? := null
+  wakeup-us_/int := 0
+
+  manager -> StateManager: return machine as StateManager
+
+  leave: if send-task_: send-task_.cancel
+
+  /** Drops the deferred answers that another host has just given (RFC 6762 §7.4). */
+  suppress-duplicates decoded/dns.DecodedPacket -> none:
+    if deferred_.is-empty: return
+    check := : | res/dns.Resource |
+      if res.type == dns.RECORD-PTR:
+        key := manager.record-rate-key_ res
+        pending/DeferredRecord_? := deferred_.get key
+        if pending and res.ttl >= pending.record.ttl and
+            (dns.resource-rdata-matches_ res pending.record):
+          deferred_.remove key
+    decoded.resources.do check
+    decoded.additionals.do check
+
+  enqueue-or-send records/List now/int
+      --additionals/List=[]
+      --min-interval-us/int
+      --delay-us/int=0 -> none:
+    last-times := manager.last-multicast-times_
+    ready := []
+    attached-adds := false
+    records.do: | rec/dns.Resource |
+      key := manager.record-rate-key_ rec
+      last := last-times.get key
+      rate-due := last ? (last + min-interval-us) : now
+      target-due := max rate-due (now + delay-us)
+      if target-due <= now:
+        ready.add rec
+        last-times[key] = now
+      else:
+        existing/DeferredRecord_? := deferred_.get key
+        if existing:
+          effective-due := min existing.due-us target-due
+          merged-adds := (not attached-adds and existing.additionals.is-empty) ? additionals : existing.additionals
+          if not attached-adds and existing.additionals.is-empty and not additionals.is-empty:
+            attached-adds = true
+          deferred_[key] = DeferredRecord_ rec key effective-due merged-adds
+        else if deferred_.size < StateManager.MAX-DEFERRED-RECORDS_:
+          batch-adds := (not attached-adds and not additionals.is-empty) ? additionals : []
+          if not batch-adds.is-empty: attached-adds = true
+          deferred_[key] = DeferredRecord_ rec key target-due batch-adds
+
+    ready-additionals := []
+    if not ready.is-empty:
+      // Supplemental additional records are included opportunistically when
+      // permitted by the rate limit, and are never deferred into standalone packets.
+      additionals.do: | rec/dns.Resource |
+        key := manager.record-rate-key_ rec
+        last := last-times.get key
+        if not last or (now - last) >= min-interval-us:
+          ready-additionals.add rec
+          last-times[key] = now
+
+    manager.prune-last-multicast-times_ now
+
+    if not ready.is-empty:
+      manager.send-raw_
+          --queries=[]
+          --records=ready
+          --additionals=ready-additionals
+          --is-response
+          --is-authoritative
+
+    schedule_
+
+  schedule_ -> none:
+    if deferred_.is-empty: return
+    earliest-due := int.MAX
+    deferred_.do --values: | item/DeferredRecord_ |
+      earliest-due = min earliest-due item.due-us
+
+    // If a task is already scheduled to wake at or before earliest-due, let it run.
+    if send-task_:
+      if wakeup-us_ <= earliest-due: return
+      send-task_.cancel
+
+    wakeup-us_ = earliest-due
+    // Entering the event in the task throws, if the task was canceled.
+    machine := manager
+    send-task_ = task::
+      sleep (Duration --us=(max 0 (earliest-due - Time.monotonic-us)))
+      machine.event:
+        if is-active:
+          send-task_ = null
+          send-due_
+          schedule_
+
+  send-due_ -> none:
+    last-times := manager.last-multicast-times_
+    now := Time.monotonic-us
+    due-records := []
+    candidate-additionals := []
+    sent-keys := []
+    // Coalesce any record due within 5ms into a single UDP packet.
+    deferred_.do: | key item/DeferredRecord_ |
+      if item.due-us <= now + 5_000:
+        due-records.add item.record
+        last-times[key] = now
+        sent-keys.add key
+        item.additionals.do: | add-rec/dns.Resource |
+          manager.add-unique-record_ candidate-additionals add-rec
+    sent-keys.do: deferred_.remove it
+
+    due-additionals := []
+    candidate-additionals.do: | add-rec/dns.Resource |
+      if not (due-records.any (: dns.resource-equals it add-rec)):
+        add-key := manager.record-rate-key_ add-rec
+        last := last-times.get add-key
+        if not last or (now - last) >= StateManager.MULTICAST-RATE-LIMIT-WINDOW-US_:
+          due-additionals.add add-rec
+          last-times[add-key] = now
+
+    if not due-records.is-empty:
+      manager.send-raw_
+          --queries=[]
+          --records=due-records
+          --additionals=due-additionals
+          --is-response
+          --is-authoritative
 
 class RegisteredService:
   type/string

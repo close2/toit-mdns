@@ -13,7 +13,7 @@ import net.modules.dns
 import mdns.private.dns_helper as dns-helper
 import mdns.private.mdns_socket show MdnsSocket
 import mdns.private.conflict_manager show ConflictManager
-import mdns.private.state_manager show StateManager
+import mdns.private.state_manager show StateManager WaitingToProbe
 import .e2e-param show TEST-PORT
 
 main:
@@ -79,14 +79,14 @@ test-register-service-during-probing-restarts:
     sleep (Duration --ms=300)
     expect-equals StateManager.STATE-PROBING sm.state_
 
-    generation-before := sm.probe-generation_
+    probing := sm.event: sm.current
     sm.register-service "_http._tcp" 8080 --txt={"path": "/"}
-    // After the fix the generation must bump, even though we were
+    // After the fix a new state must be entered, even though we were
     // already in STATE-PROBING.
-    expect sm.probe-generation_ > generation-before
+    expect-not probing.is-active
         --message="register-service must restart probing for new services"
-    // probe-count_ has just been reset.
-    expect-equals 0 sm.probe-count_
+    // No probe of the new cycle has been sent yet.
+    expect (sm.event: sm.current is WaitingToProbe)
 
     // The new probe cycle should still complete and reach ESTABLISHED.
     deadline := Time.monotonic-us + 5_000_000
@@ -115,13 +115,14 @@ test-rapid-reprobe-does-not-leak-old-task:
   sm := StateManager socket cm "rapid-reprobe.local" local-ip --expected-port=TEST-PORT
   sm.start
   try:
-    // Force several rapid re-probes.  Each one bumps the generation;
+    // Force several rapid re-probes.  Each one enters a new state;
     // none must be lost.
-    start-generation := sm.probe-generation_
     5.repeat:
       sleep (Duration --ms=30)
+      before := sm.event: sm.current
       sm.set-hostname "rapid-reprobe-$(it).local"
-    expect sm.probe-generation_ >= start-generation + 5
+      expect-not before.is-active
+      expect-equals StateManager.STATE-PROBING sm.state_
     // Eventually the last cycle must complete normally.
     deadline := Time.monotonic-us + 6_000_000
     while sm.state_ != StateManager.STATE-ESTABLISHED and Time.monotonic-us < deadline:
@@ -160,19 +161,19 @@ test-register-service-is-idempotent:
     while sm.state_ != StateManager.STATE-ESTABLISHED and Time.monotonic-us < deadline:
       sleep (Duration --ms=50)
     expect-equals StateManager.STATE-ESTABLISHED sm.state_
-    generation-after-first := sm.probe-generation_
+    established := sm.event: sm.current
 
     // Re-registering the exact same service is a no-op.
     sm.register-service "_http._tcp" 80 --name="App" --txt={"path": "/"}
     expect-equals 1 sm.services-count
-    expect (sm.probe-generation_ == generation-after-first)
-        --message="identical re-register must not bump probe-generation"
+    expect established.is-active
+        --message="identical re-register must not change the state"
 
     // Changing the port replaces the entry and re-probes.
     sm.register-service "_http._tcp" 8080 --name="App" --txt={"path": "/"}
     expect-equals 1 sm.services-count
-    expect sm.probe-generation_ > generation-after-first
-        --message="changed port must restart probing"
+    expect-not established.is-active
+        --message="changed port must restart the announcement"
 
     // A different instance-name adds a new entry.
     sm.register-service "_http._tcp" 80 --name="Other"
