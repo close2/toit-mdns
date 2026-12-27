@@ -229,7 +229,8 @@ class StateManager extends Machine:
       if source.port != expected-port_: return
 
     event:
-      if active_: active_.process-packet decoded --source=source
+      state := active_
+      if state: state.process-packet decoded --source=source
 
   /** Whether $decoded has a probe for our hostname that wins against ours (RFC 6762 §8.2). */
   loses-hostname-tiebreak_ decoded/dns.DecodedPacket -> bool:
@@ -759,6 +760,8 @@ abstract class ClaimedState extends ManagerState:
   announce-change -> none: become (Announcing Claim)
 
   process-packet decoded/dns.DecodedPacket --source/net.SocketAddress? -> none:
+    // This runs for every packet: look up the manager only once.
+    manager := this.manager
     if manager.has-hostname-conflict_ decoded or
         (manager.services_.any: manager.has-service-conflict_ it decoded):
       log.warn "Conflict detected while established; resetting to probing"
