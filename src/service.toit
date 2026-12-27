@@ -167,38 +167,39 @@ class MdnsServiceProvider extends services.ServiceProvider
     names.validate-txt txt
     ensure-socket_
 
-    committed-key := client-commitments_.get client
-    if not committed-key:
-      throw "PERMISSION_DENIED: client has not set a hostname"
-    if target-hostname != null and target-hostname.to-ascii-lower != committed-key:
-      throw "PERMISSION_DENIED: cannot register service on another hostname"
+    with-manager-event_ client:
+      committed-key := client-commitments_.get client
+      if not committed-key:
+        throw "PERMISSION_DENIED: client has not set a hostname"
+      if target-hostname != null and target-hostname.to-ascii-lower != committed-key:
+        throw "PERMISSION_DENIED: cannot register service on another hostname"
 
-    manager/StateManager? := managers_.get committed-key
-    if not manager:
-      throw "HOSTNAME_NOT_ACTIVE: '$committed-key' (call set-hostname first)"
+      manager/StateManager? := managers_.get committed-key
+      if not manager:
+        throw "HOSTNAME_NOT_ACTIVE: '$committed-key' (call set-hostname first)"
 
-    is-default := name == null
-    effective-name := effective-instance-name_ client manager type name
-    service-key := "$(committed-key)|$(type.to-ascii-lower)|$(effective-name.to-ascii-lower)"
+      is-default := name == null
+      effective-name := effective-instance-name_ client manager type name
+      service-key := "$(committed-key)|$(type.to-ascii-lower)|$(effective-name.to-ascii-lower)"
 
-    existing-owner := service-owners_.get service-key
-    if existing-owner != null and existing-owner != client:
-      throw "PERMISSION_DENIED: service is owned by another client"
+      existing-owner := service-owners_.get service-key
+      if existing-owner != null and existing-owner != client:
+        throw "PERMISSION_DENIED: service is owned by another client"
 
-    owned := client-services_.get client
-    if existing-owner == null:
-      if owned and owned.size >= MAX-SERVICES-PER-CLIENT_:
-        throw "QUOTA_EXCEEDED: too many services for client"
-      if manager.services-count >= MAX-SERVICES-PER-HOSTNAME_:
-        throw "QUOTA_EXCEEDED: too many services for hostname"
+      owned := client-services_.get client
+      if existing-owner == null:
+        if owned and owned.size >= MAX-SERVICES-PER-CLIENT_:
+          throw "QUOTA_EXCEEDED: too many services for client"
+        if manager.services-count >= MAX-SERVICES-PER-HOSTNAME_:
+          throw "QUOTA_EXCEEDED: too many services for hostname"
 
-    manager.register-service type svc-port --txt=txt --name=effective-name
-    entry := RegisteredEntry_ service-key type effective-name is-default
-    if not owned:
-      owned = {:}
-      client-services_[client] = owned
-    owned[service-key] = entry
-    service-owners_[service-key] = client
+      manager.register-service type svc-port --txt=txt --name=effective-name
+      entry := RegisteredEntry_ service-key type effective-name is-default
+      if not owned:
+        owned = {:}
+        client-services_[client] = owned
+      owned[service-key] = entry
+      service-owners_[service-key] = client
 
   /**
   Returns the instance name with which a service is known to the $manager.
@@ -218,23 +219,47 @@ class MdnsServiceProvider extends services.ServiceProvider
   client-unregister_ client/int type/string --name/string?=null -> bool:
     names.validate-service-type type
     if name: names.validate-instance-name name
-    owned/Map? := client-services_.get client
-    if not owned or owned.is-empty: return false
-    committed-key := client-commitments_.get client
-    if not committed-key: return false
-    manager/StateManager? := managers_.get committed-key
-    if not manager: return false
+    with-manager-event_ client:
+      owned/Map? := client-services_.get client
+      if not owned or owned.is-empty: return false
+      committed-key := client-commitments_.get client
+      if not committed-key: return false
+      manager/StateManager? := managers_.get committed-key
+      if not manager: return false
 
-    effective-name := effective-instance-name_ client manager type name
-    key := "$(committed-key)|$(type.to-ascii-lower)|$(effective-name.to-ascii-lower)"
-    entry/RegisteredEntry_? := owned.get key
-    if not entry: return false
-    if (service-owners_.get entry.service-key) != client: return false
+      effective-name := effective-instance-name_ client manager type name
+      key := "$(committed-key)|$(type.to-ascii-lower)|$(effective-name.to-ascii-lower)"
+      entry/RegisteredEntry_? := owned.get key
+      if not entry: return false
+      if (service-owners_.get entry.service-key) != client: return false
 
-    owned.remove entry.service-key
-    if owned.is-empty: client-services_.remove client
-    service-owners_.remove entry.service-key
-    return manager.unregister-service entry.type --name=entry.instance-name
+      owned.remove entry.service-key
+      if owned.is-empty: client-services_.remove client
+      service-owners_.remove entry.service-key
+      return manager.unregister-service entry.type --name=entry.instance-name
+    unreachable
+
+  /**
+  Calls the $block as an event of the manager of the $client, if it has one.
+
+  Changing a service can wait for the manager. By then, the client might be gone,
+    its hostname renamed, or the service taken by another client. Therefore, wait
+    first, and only then look at the maps.
+  */
+  with-manager-event_ client/int [block] -> none:
+    while true:
+      manager := manager-of_ client
+      if not manager:
+        block.call
+        return
+      manager.event:
+        if (manager-of_ client) == manager:
+          block.call
+          return
+
+  manager-of_ client/int -> StateManager?:
+    key := client-commitments_.get client
+    return key and managers_.get key
 
   /**
   Removes the hostname and the services of the $client from all maps.
@@ -262,11 +287,12 @@ class MdnsServiceProvider extends services.ServiceProvider
 
     manager-refs_[key] = refs
     return ::
-      services.do: | service-key entry/RegisteredEntry_ |
-        // Give up the ownership as late as possible. Otherwise another client
-        // could register the service just before it is unregistered here.
-        service-owners_.remove service-key
-        manager.unregister-service entry.type --name=entry.instance-name
+      // One event. Otherwise another client could register a service between the
+      // two calls, and it would be unregistered here.
+      manager.event:
+        services.do: | service-key entry/RegisteredEntry_ |
+          service-owners_.remove service-key
+          manager.unregister-service entry.type --name=entry.instance-name
 
   client-set-hostname_ client/int name/string -> none:
     names.validate-hostname name
