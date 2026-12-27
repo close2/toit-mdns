@@ -4,4 +4,5 @@ environment:
   sdk: ^2.0.0-alpha.191
 dependencies:
   statemachine:
-    path: ../toit-statemachine
+    url: github.com/close2/toit-statemachine
+    version: ^1.0.0
