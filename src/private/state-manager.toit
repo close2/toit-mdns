@@ -672,8 +672,6 @@ A state of a $StateManager.
 - $Announcing, $Established: inside of a $Claim.
 */
 abstract class ManagerState extends State:
-  constructor --outer/State?=null: super --outer=outer
-
   manager -> StateManager: return machine as StateManager
 
   /** One of the `StateManager.STATE-*` constants. */
@@ -749,9 +747,9 @@ class Probing extends UnclaimedState:
 
 /** A state inside of a $Claim. */
 abstract class ClaimedState extends ManagerState:
-  claim/Claim
+  outer/Claim
 
-  constructor .claim: super --outer=claim
+  constructor .outer:
 
   withdraw records/List -> none:
     manager.send-raw_ --queries=[] --records=records --is-response --is-authoritative
@@ -770,27 +768,27 @@ abstract class ClaimedState extends ManagerState:
       become WaitingToProbe
       return
     if decoded.is-response:
-      claim.suppress-duplicates decoded
+      outer.suppress-duplicates decoded
     else if manager.has-relevant-question_ decoded:
-      manager.send-response_ claim decoded --source=source
+      manager.send-response_ outer decoded --source=source
 
 /** Sends two announcements (RFC 6762 §8.3). */
 class Announcing extends ClaimedState:
-  constructor claim/Claim: super claim
+  constructor outer/Claim: super outer
 
   phase: return StateManager.STATE-ANNOUNCING
 
   enter:
-    // Not directly, as a client that updates a service might be canceled.
+    // Not directly, as a client that updates a service shouldn't have to wait.
     after::
       manager.send-announcement_
       after --s=1::
         manager.send-announcement_
-        become (Established claim)
+        become (Established outer)
 
 /** Answers queries. */
 class Established extends ClaimedState:
-  constructor claim/Claim: super claim
+  constructor outer/Claim: super outer
 
   phase: return StateManager.STATE-ESTABLISHED
 
@@ -805,14 +803,10 @@ Owns the answers that are multicast later.
 */
 class Claim extends State:
   deferred_/Map ::= {:}  // rate-key -> DeferredRecord_
-  // Not a timer of the state ($after), since these can't be canceled, and are
-  // only released when the state is left. That could take months.
-  send-task_/Task? := null
+  send-timer_/Timeout? := null
   wakeup-us_/int := 0
 
   manager -> StateManager: return machine as StateManager
-
-  leave: if send-task_: send-task_.cancel
 
   /** Drops the deferred answers that another host has just given (RFC 6762 §7.4). */
   suppress-duplicates decoded/dns.DecodedPacket -> none:
@@ -884,21 +878,18 @@ class Claim extends State:
     deferred_.do --values: | item/DeferredRecord_ |
       earliest-due = min earliest-due item.due-us
 
-    // If a task is already scheduled to wake at or before earliest-due, let it run.
-    if send-task_:
-      if wakeup-us_ <= earliest-due: return
-      send-task_.cancel
+    timer := send-timer_
+    // If the timer already runs, and is early enough, keep it.
+    if timer and timer.is-active and wakeup-us_ <= earliest-due: return
 
     wakeup-us_ = earliest-due
-    // Entering the event in the task throws, if the task was canceled.
-    machine := manager
-    send-task_ = task::
-      sleep (Duration --us=(max 0 (earliest-due - Time.monotonic-us)))
-      machine.event:
-        if is-active:
-          send-task_ = null
-          send-due_
-          schedule_
+    delay-us := max 0 (earliest-due - Time.monotonic-us)
+    if timer:
+      timer.restart --us=delay-us
+    else:
+      send-timer_ = after --us=delay-us::
+        send-due_
+        schedule_
 
   send-due_ -> none:
     last-times := manager.last-multicast-times_
