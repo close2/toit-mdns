@@ -31,7 +31,8 @@ run-h7_ runner/HwRunner -> none:
   w.close
   sleep --ms=150
 
-  free-before := (system.process-stats)[system.STATS-INDEX-SYSTEM-FREE-MEMORY]
+  // Collect the garbage first. Otherwise it counts as lost memory.
+  free-before := (system.process-stats --gc)[system.STATS-INDEX-SYSTEM-FREE-MEMORY]
 
   8.repeat: | i |
     c := LocalMdnsClient --hostname="hw7-cyc-$(i).local"
@@ -69,7 +70,7 @@ run-h7_ runner/HwRunner -> none:
     provider.close
 
   sleep --ms=300
-  free-after := (system.process-stats)[system.STATS-INDEX-SYSTEM-FREE-MEMORY]
+  free-after := (system.process-stats --gc)[system.STATS-INDEX-SYSTEM-FREE-MEMORY]
   free-drop := free-before - free-after
   print "H7 stats: free_before=$free-before free_after=$free-after free_drop=$free-drop"
   runner.check (free-drop < 16_384) "H7 open/close + recovery free memory delta bounded" "free_drop=$free-drop"
