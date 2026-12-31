@@ -9,7 +9,7 @@ import net.modules.dns
 
 import mdns.client show Client
 import mdns.private.dns-helper as dns-helper
-import mdns.private.state-manager show RegisteredService StateManager
+import mdns.private.state-manager show Probing RegisteredService StateManager
 import mdns.service show MdnsServiceProvider
 
 import .e2e-param show TEST-PORT
@@ -48,7 +48,7 @@ wait-established manager/StateManager -> none:
 /** Lets a peer claim the names of the given $records while the $manager is probing. */
 cause-conflict manager/StateManager records/List -> none:
   with-timeout --ms=2_000:
-    while not manager.first-probe-sent_: sleep --ms=5
+    while not (manager.event: manager.current is Probing): sleep --ms=5
   packet := dns-helper.encode-mdns-packet [] records --is-response
   manager.process-packet (dns-helper.parse packet) --source=PEER
 

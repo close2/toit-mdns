@@ -213,7 +213,7 @@ test-service-reconnect-dedup-after-rename:
     expect-equals 1 sm.services-count
 
     // Simulate a probing conflict renaming "Clock" -> "Clock-2".
-    sm.handle-service-conflict_ 0
+    sm.event: sm.handle-service-conflict_ 0
     expect-equals 1 sm.services-count
 
     // Re-registering with the original name "Clock" (e.g. after Wi-Fi reconnect)

@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.2.0
+
+The state manager now uses the package [statemachine](https://github.com/close2/toit-statemachine), with a class for each state. The packets on the network are the same.
+
+### Memory
+- A responder needs about 830 bytes while it probes, instead of 2,100, and no task while it waits. The code gets about 4 KB larger.
+
+### Bug Fixes
+- A service that is registered right after another one was updated is announced.
+- No answer is sent after the goodbyes of `stop`.
+- The old hostname isn't answered anymore after its goodbye in `set-hostname`.
+
 ## v2.1.0
 
 ### Compatibility

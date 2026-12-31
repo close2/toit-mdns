@@ -360,7 +360,7 @@ test-section-9-2-conflict-rename:
   local-ip := net.IpAddress.parse "192.168.1.50"
   sm := StateManager socket cm "rename.local" local-ip --expected-port=TEST-PORT
   sm.start
-  sleep (Duration --ms=300)
+  sleep (Duration --ms=500)
 
   // Inject conflict during probing from correct port.
   other-ip := net.IpAddress.parse "192.168.1.99"

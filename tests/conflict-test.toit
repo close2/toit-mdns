@@ -29,8 +29,9 @@ test-conflict-resolution:
   // Simulate an incoming authoritative response for "test.local" (Conflict!)
   // This should trigger a rename to "test-2.local"
   
-  // Wait for probing to have started (jitter 0-250ms + first probe).
-  sleep (Duration --ms=300)
+  // The first probe is sent after 0 to 250 ms, and probing takes 750 ms. Wait
+  // until the middle, so slow machines have time.
+  sleep (Duration --ms=500)
   
   // Construct conflict packet
   questions := []
@@ -78,7 +79,7 @@ test-conflict-resolution-with-hyphenated-hostname:
   state-manager := StateManager socket conflict-manager hostname local-ip --expected-port=TEST-PORT
 
   state-manager.start
-  sleep (Duration --ms=300)
+  sleep (Duration --ms=500)
 
   fake-ip := net.IpAddress.parse "1.1.1.2"
   answers := [dns.AResource hostname 120 fake-ip --flush=true]
