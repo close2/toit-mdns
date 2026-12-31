@@ -36,7 +36,7 @@ test-reprobe-in-established:
   expect-equals hostname state-manager.hostname
 
   // A subsequent conflict after the first probe is sent causes a rename.
-  sleep (Duration --ms=350)
+  sleep (Duration --ms=500)
   state-manager.process-packet (dns.parse packet)
   expect-equals "defend-me-2.local" state-manager.hostname
 
@@ -91,7 +91,7 @@ test-state-not-clobbered-after-announcing-conflict:
   // First conflict resets to PROBING; wait for first probe then send second to rename.
   state-manager.process-packet (dns.parse packet)
   expect-equals StateManager.STATE-PROBING state-manager.state_
-  sleep (Duration --ms=350)
+  sleep (Duration --ms=500)
   state-manager.process-packet (dns.parse packet)
 
   // Wait past the old enter-announcing_ 1s sleep window.

@@ -76,7 +76,7 @@ test-register-service-during-probing-restarts:
   try:
     // Wait briefly so the probe loop has issued at least one probe and
     // we are partway through the cycle.
-    sleep (Duration --ms=300)
+    sleep (Duration --ms=500)
     expect-equals StateManager.STATE-PROBING sm.state_
 
     probing := sm.event: sm.current

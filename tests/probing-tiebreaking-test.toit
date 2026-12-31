@@ -30,7 +30,7 @@ test-same-ip-no-conflict:
   sm := StateManager socket cm hostname local-ip --expected-port=TEST-PORT
   sm.start
   // Allow probing to start (jitter + first probe).
-  sleep (Duration --ms=300)
+  sleep (Duration --ms=500)
 
   // Inject authoritative response with same IP — not a conflict.
   answers := [dns.AResource hostname 120 local-ip --flush=true]
@@ -56,7 +56,7 @@ test-authoritative-response-conflict:
 
   sm := StateManager socket cm hostname local-ip --expected-port=TEST-PORT
   sm.start
-  sleep (Duration --ms=300)
+  sleep (Duration --ms=500)
 
   other-ip := net.IpAddress.parse "192.168.1.99"
   answers := [dns.AResource hostname 120 other-ip --flush=true]
@@ -85,7 +85,7 @@ test-tiebreak-we-win:
 
   sm := StateManager socket cm hostname local-ip --expected-port=TEST-PORT
   sm.start
-  sleep (Duration --ms=300)
+  sleep (Duration --ms=500)
 
   // Simulate receiving a probe (query with Authority Section) from a
   // host with a LOWER IP. We should ignore it (we win tiebreak).
@@ -121,7 +121,7 @@ test-tiebreak-we-lose:
 
   sm := StateManager socket cm hostname local-ip --expected-port=TEST-PORT
   sm.start
-  sleep (Duration --ms=300)
+  sleep (Duration --ms=500)
 
   // Simulate receiving a probe from a host with a HIGHER IP.
   // We lose the tiebreak — should defer (not rename immediately,
